@@ -509,6 +509,39 @@
         "hover_color": "#1A252F"
       },
       {
+        "id": "cluster-v2-harman2026",
+        "display": "drm",
+        "enabled": true,
+        "page": "cluster-v2",
+        "text": "Harman 2026",
+        "subtitle": "The 2026 Figma design",
+        "icon": "/usr/share/qt-apps/icons/cluster-v2.svg",
+        "program": "/usr/share/qt-apps/cluster-v2.sh",
+        "available_command": "/usr/share/qt-apps/cluster-v2.sh --check",
+        "arguments": [
+          "--theme=harman2026"
+        ],
+        "working_directory": "/tmp",
+        "position": {
+          "row": 2,
+          "column": 2
+        },
+        "size": {
+          "width": 640,
+          "height": 200
+        },
+        "icon_size": {
+          "width": 100,
+          "height": 100
+        },
+        "icon_layout": "icon_top",
+        "font_size": 30,
+        "border_radius": 20,
+        "accent_color": "#E0A458",
+        "background_color": "#2C3E50",
+        "hover_color": "#1A252F"
+      },
+      {
         "id": "slideshow",
         "display": "drm",
         "enabled": false,
