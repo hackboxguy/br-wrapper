@@ -1,0 +1,45 @@
+# fpd-hid-bridge: Pi4 USB-C HID bridge for a remote display fed by an external PC
+cmake_minimum_required(VERSION 3.10)
+
+project(fpd-hid-bridge VERSION 0.1.0 LANGUAGES C)
+include(GNUInstallDirs)
+
+add_executable(fpd-hid-bridge src/fpd-hid-bridge.c)
+target_compile_options(fpd-hid-bridge PRIVATE -Wall -Wextra)
+set_target_properties(fpd-hid-bridge PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+
+set(FPD_BIN_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}")
+set(FPD_SHARE_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge")
+set(FPD_DOC_DIR "${FPD_SHARE_DIR}")
+
+install(TARGETS fpd-hid-bridge RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(PROGRAMS
+    src/fpd-usb-gadget.sh
+    src/fpd-bridge-mode.sh
+    src/fpd-bridge-opts.sh
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+foreach(unit fpd-usb-bridge.service fpd-hid-bridge.service qt-demo-launcher-video-source.conf)
+    configure_file(systemd/${unit}.in ${CMAKE_CURRENT_BINARY_DIR}/${unit} @ONLY)
+endforeach()
+
+if(NOT DEFINED INSTALL_SYSTEMD_SERVICES OR INSTALL_SYSTEMD_SERVICES)
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-bridge.service
+        ${CMAKE_CURRENT_BINARY_DIR}/fpd-hid-bridge.service
+        DESTINATION lib/systemd/system
+    )
+endif()
+
+# The launcher drop-in and the PC-side files are copied by the image hook / by
+# hand, so they are installed as data.
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/qt-demo-launcher-video-source.conf
+    README.md
+    host/70-fpd-hid-bridge.rules
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge
+)
+install(PROGRAMS host/fpd-ctl DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge)
+
+message(STATUS "fpd-hid-bridge: configured (bin ${FPD_BIN_DIR})")

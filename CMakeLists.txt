@@ -60,6 +60,7 @@ message(STATUS "========================================")
 # These packages don't require Qt5
 add_subdirectory(package/disp-can-ctrl/src)
 add_subdirectory(package/hh983-serializer/src)
+add_subdirectory(package/fpd-hid-bridge)
 # qvue-warp before the player: the player links libqvuewarp when it exists
 add_subdirectory(package/qvue-warp)
 add_subdirectory(package/micropanel-media-player)

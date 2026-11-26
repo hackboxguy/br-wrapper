@@ -1,0 +1,4 @@
+# PC side: let the logged-in user talk to the Pi4 fpd-hid-bridge control
+# interface (interface 1) with fpd-ctl, without sudo.
+# Install: sudo cp 70-fpd-hid-bridge.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", ATTRS{bInterfaceNumber}=="01", MODE="0660", TAG+="uaccess"

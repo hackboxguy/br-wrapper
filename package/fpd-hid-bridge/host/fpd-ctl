@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""fpd-ctl: talk to the remote display behind a Pi4 fpd-hid-bridge over USB HID.
+
+Runs on the PC that feeds the display's DP input. Needs read/write access to
+the bridge's control hidraw node (see 70-fpd-hid-bridge.rules).
+
+  fpd-ctl info                      bridge, display type, versions
+  fpd-ctl link                      983 link / DP recovery counters
+  fpd-ctl power [on|off]            panel power (display MCU)
+  fpd-ctl brightness [0-100]        get / set brightness (als-dimmer)
+  fpd-ctl brightness +10 | -10      adjust
+  fpd-ctl mode [auto|manual]        get / set als-dimmer mode
+  fpd-ctl status                    als-dimmer get_status
+  fpd-ctl als '{"command":"..."}'   any als-dimmer command, verbatim
+  fpd-ctl raw  '{"command":"..."}'  any bridge command, verbatim
+"""
+import glob
+import json
+import os
+import select
+import sys
+import time
+
+VID, PID = 0x1D6B, 0x0104
+CTRL_IFACE = "1.1"          # interface 1 of the gadget's configuration
+REPORT_LEN = 64
+HDR = 4
+PAYLOAD = REPORT_LEN - HDR
+FIRST, LAST = 0x01, 0x02
+CH_BRIDGE, CH_ALS = 0, 1
+
+
+def find_node():
+    for d in glob.glob("/sys/class/hidraw/hidraw*"):
+        dev = os.path.realpath(os.path.join(d, "device"))
+        name = os.path.basename(dev)              # 0003:1D6B:0104.000N
+        parts = name.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            vid, pid = int(parts[1], 16), int(parts[2].split(".")[0], 16)
+        except ValueError:
+            continue
+        # the USB interface directory is the parent, e.g. 1-8:1.1
+        iface = os.path.basename(os.path.dirname(dev))
+        if (vid, pid) == (VID, PID) and iface.endswith(":" + CTRL_IFACE):
+            return "/dev/" + os.path.basename(d)
+    return None
+
+
+class Bridge:
+    def __init__(self, node):
+        self.fd = os.open(node, os.O_RDWR)
+        self.seq = 0
+        self._drain()
+
+    def _drain(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            os.read(self.fd, REPORT_LEN)
+
+    def call(self, ch, msg, timeout=3.0):
+        data = msg.encode() if isinstance(msg, str) else msg
+        self.seq = (self.seq + 1) & 0xFF
+        off = 0
+        while True:
+            chunk = data[off:off + PAYLOAD]
+            flags = (FIRST if off == 0 else 0) | (LAST if off + len(chunk) >= len(data) else 0)
+            rep = bytes([ch, self.seq, flags, len(chunk)]) + chunk
+            # hidraw: first byte is the report ID (0 = none), then the report
+            os.write(self.fd, b"\x00" + rep.ljust(REPORT_LEN, b"\x00"))
+            off += len(chunk)
+            if off >= len(data):
+                break
+        buf = b""
+        started = False
+        while True:
+            r, _, _ = select.select([self.fd], [], [], timeout)
+            if not r:
+                raise TimeoutError("no reply from fpd-hid-bridge")
+            rep = os.read(self.fd, REPORT_LEN)
+            if len(rep) < HDR or rep[0] != ch or rep[1] != self.seq:
+                continue              # stale or foreign reply
+            if rep[2] & FIRST:
+                buf, started = b"", True
+            if not started:
+                continue
+            buf += rep[HDR:HDR + rep[3]]
+            if rep[2] & LAST:
+                return json.loads(buf.decode())
+
+
+def als(b, command, **params):
+    req = {"version": "1.0", "command": command}
+    if params:
+        req["params"] = params
+    return b.call(CH_ALS, json.dumps(req))
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    node = os.environ.get("FPD_CTL_DEV") or find_node()
+    for _ in range(50):                  # just plugged in / mode just switched
+        if node:
+            break
+        time.sleep(0.1)
+        node = find_node()
+    if not node:
+        print("fpd-ctl: no fpd-hid-bridge control interface found", file=sys.stderr)
+        return 1
+    b = Bridge(node)
+    cmd, args = argv[1], argv[2:]
+
+    if cmd == "info":
+        r = b.call(CH_BRIDGE, '{"command":"get_info"}')
+    elif cmd == "link":
+        r = b.call(CH_BRIDGE, '{"command":"link_status"}')
+    elif cmd == "power":
+        if args:
+            r = b.call(CH_BRIDGE, json.dumps({"command": "panel_power",
+                                              "on": 1 if args[0] in ("on", "1") else 0}))
+        else:
+            r = b.call(CH_BRIDGE, '{"command":"panel_power"}')
+    elif cmd == "brightness":
+        if not args:
+            r = als(b, "get_status")
+            if r.get("status") == "success":
+                print(r["data"].get("brightness"))
+                return 0
+        elif args[0][0] in "+-":
+            r = als(b, "adjust_brightness", delta=int(args[0]))
+        else:
+            r = als(b, "set_brightness", brightness=int(args[0]))
+    elif cmd == "mode":
+        if args:
+            r = als(b, "set_mode", mode=args[0])
+        else:
+            r = als(b, "get_status")
+            if r.get("status") == "success":
+                print(r["data"].get("mode"))
+                return 0
+    elif cmd == "status":
+        r = als(b, "get_status")
+    elif cmd == "als" and args:
+        r = b.call(CH_ALS, args[0])
+    elif cmd == "raw" and args:
+        r = b.call(CH_BRIDGE, args[0])
+    else:
+        print(__doc__)
+        return 2
+    print(json.dumps(r, indent=2))
+    return 0 if r.get("status") == "success" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

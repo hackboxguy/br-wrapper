@@ -1,0 +1,7 @@
+# Drop-in for qt-demo-launcher.service (installed by the micropanel image as
+# /etc/systemd/system/qt-demo-launcher.service.d/10-video-source.conf).
+# In "external" video-source mode a PC feeds the display and the touch belongs
+# to fpd-hid-bridge, so the launcher does not start. In the default "pi" mode
+# (also when no mode was ever set) the condition passes and nothing changes.
+[Service]
+ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh is-pi

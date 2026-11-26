@@ -1,0 +1,15 @@
+[Unit]
+Description=FPD remote display: touch + control bridge to the USB HID gadget
+Documentation=file://@FPD_DOC_DIR@/README.md
+BindsTo=fpd-usb-bridge.service
+After=fpd-usb-bridge.service als-dimmer.service
+
+[Service]
+Type=simple
+ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh is-external
+ExecStart=@FPD_BIN_DIR@/fpd-usb-gadget.sh run-bridge
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
