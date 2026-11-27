@@ -550,6 +550,20 @@ class Channel3(Base):
         b.call(0, {"command": "panel_power", "on": 0})
         self.assertTrue(b.wait_events(2.5, lambda ev: {"event": "panel_power", "data": {"on": False}} in ev))
 
+    def test_panel_power_from_another_clients_read(self):
+        """display-hub dc825f8 names IOC 0x0100 panel_power in display.get_state: a read by
+        another hub client (the web page) shows as an event within one 2 s poll."""
+        b = self.start()
+        b.call(3, {"subscribe": ["panel_power"]})
+        self.assertTrue(b.wait_events(2.0, lambda ev: {"event": "panel_power", "data": {"on": True}} in ev))
+        b.events.clear()
+        n = self.hub.count("panel.get_power")
+        self.hub.replies["display.get_state"]["registers"] = [
+            {"device": "ioc", "reg": 256, "name": "panel_power", "dir": "read", "raw": [0],
+             "value": {"on": False}, "ms_ago": 100, "session": 4}]
+        self.assertTrue(b.wait_events(3.0, lambda ev: {"event": "panel_power", "data": {"on": False}} in ev))
+        self.assertEqual(self.hub.count("panel.get_power"), n, "no I2C read of its own for it")
+
     def test_overflow(self):
         b = self.start()
         b.call(3, {"subscribe": ["device"]})

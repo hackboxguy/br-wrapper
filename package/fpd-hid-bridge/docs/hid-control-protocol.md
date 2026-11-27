@@ -314,7 +314,7 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `brightness` | `{"percent":42,"nits":512.3}` (`nits` when calibrated) | als-dimmer `get_status`, polled 1 Hz while subscribed |
   | `mode` | `{"mode":"auto"\|"manual"\|"manual_temporary"}` | same poll |
   | `privacy` | `{"level":0,"film":false}` | same poll |
-  | `panel_power` | `{"on":true}` | the bridge's own `panel.get_power` reads (channels 0 and 2, a real read 1 s after any `panel_power` / `panel.set_power` it handled, and one at subscribing, cached ≥ 2 s), plus a `panel_power` entry in hub `display.get_state` if the hub's register map names one. **[0.2.0 as built]** display-hub 0.1.0 does not name the IOC's 0x0100, so other clients' reads do not show |
+  | `panel_power` | `{"on":true}` | the bridge's own `panel.get_power` reads (channels 0 and 2, a real read 1 s after any `panel_power` / `panel.set_power` it handled, and one at subscribing, cached ≥ 2 s), plus the `panel_power` entry of hub `display.get_state` (no I²C), which display-hub names from `dc825f8` on (IOC 0x0100, filled by any client's `panel.get_power` and `panel.set_power`'s read-back). With an older hub, other clients' reads do not show |
   | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}`; `{"device":"hub","state":"present"\|"absent"}` | hub `device.state` and `fpga.reconfigured` events, the device presence in the `display.get_state` poll (every 2 s while `panel_power` or `device` is subscribed; `unknown` is not an event), and the bridge's own connection to the hub |
   | `overflow` | `{"dropped":N}` | the bridge's event queue (32) overflowed; the host should re-read state |
 
