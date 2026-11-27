@@ -29,6 +29,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,11 +80,18 @@ static struct opts o = {
 	.profile = "pc-source",
 };
 
-static volatile sig_atomic_t stop;
+/* Shared by the two threads and set from the signal handler: C11 atomics (lock-free, so safe in
+ * a handler; volatile sig_atomic_t is only safe within one thread - ThreadSanitizer reported
+ * the race). */
+static atomic_int stop_flag;
 /* Set when a hidg node reports the gadget gone (ENODEV, ESHUTDOWN, EPIPE): the bridge exits 1
  * and systemd's Restart=on-failure brings it back on the re-created gadget (0.1.0 kept stale
  * fds after a manual fpd-usb-gadget.sh down/up and stopped answering). */
-static volatile sig_atomic_t fatal;
+static atomic_int fatal_flag;
+#define stop atomic_load(&stop_flag)
+#define fatal atomic_load(&fatal_flag)
+#define set_stop() atomic_store(&stop_flag, 1)
+#define set_fatal() atomic_store(&fatal_flag, 1)
 
 static int gadget_gone(int err)
 {
@@ -477,8 +485,8 @@ static int ctrl_send(int fd, int ch, int seq, const char *msg, size_t len)
 		if (write(fd, r, sizeof(r)) != sizeof(r)) {
 			if (gadget_gone(errno) && !fatal) {
 				LOG("ctrl: write: %s: the gadget is gone, exiting", strerror(errno));
-				fatal = 1;
-				stop = 1;
+				set_fatal();
+				set_stop();
 			} else {
 				LOG("ctrl: write: %s", strerror(errno));
 			}
@@ -843,8 +851,8 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch *t)
 	}
 	if (n < 0 && gadget_gone(errno) && !fatal) {
 		LOG("ctrl: read: %s: the gadget is gone, exiting", strerror(errno));
-		fatal = 1;
-		stop = 1;
+		set_fatal();
+		set_stop();
 	}
 }
 
@@ -902,7 +910,7 @@ static void usage(const char *p)
 		"  -v                      verbose\n", p);
 }
 
-static void on_sig(int s) { (void)s; stop = 1; }
+static void on_sig(int s) { (void)s; set_stop(); }
 
 int main(int argc, char **argv)
 {
@@ -1046,8 +1054,8 @@ int main(int argc, char **argv)
 				t.eagain++;
 			} else if (w < 0 && gadget_gone(errno)) {
 				LOG("touch: write: %s: the gadget is gone, exiting", strerror(errno));
-				fatal = 1;
-				stop = 1;
+				set_fatal();
+				set_stop();
 			} else {
 				t.werr++;
 				DBG("touch: write: %s", w < 0 ? strerror(errno) : "short");
@@ -1065,7 +1073,7 @@ int main(int argc, char **argv)
 			}
 		}
 	}
-	stop = 1;
+	set_stop();
 	if (have_ctrl_thread)
 		pthread_join(ctid, NULL);   /* within 1 s, plus a request in flight (<= 3 s) */
 	if (have_touch)
