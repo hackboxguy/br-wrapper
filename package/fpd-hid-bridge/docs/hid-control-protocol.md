@@ -334,7 +334,8 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   queued and sent after its reply, each as a whole message.
 - **A host that stops reading** (its tool exited without unsubscribing) loses its subscriptions:
   when an event cannot be sent within 1 s, the bridge drops them and stops polling. A host
-  subscribes again after every open anyway.
+  subscribes again after every open anyway. **Not yet tested on real hidg** (the host tests use a
+  socketpair, which does not block like an unread hidg node); part of the part-C rig check.
 - **Without the hub**, subscribing to `panel_power` or `device` still succeeds; there are no hub
   events until it appears (`{"device":"hub","state":"present"}`). The bridge tries to connect
   at most once per 2 s.
