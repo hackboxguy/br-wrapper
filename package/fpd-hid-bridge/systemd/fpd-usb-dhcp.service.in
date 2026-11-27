@@ -18,6 +18,8 @@ ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null \
     --dhcp-authoritative --dhcp-range=10.83.83.2,10.83.83.2,255.255.255.252,10m \
     --dhcp-option=option:router --dhcp-option=option:dns-server \
     --dhcp-leasefile=/run/fpd-usb-dhcp.leases
+# The lease belongs to this gadget session: no stale lease in /run after the gadget is gone.
+ExecStopPost=-/bin/rm -f /run/fpd-usb-dhcp.leases
 Restart=on-failure
 RestartSec=2
 
