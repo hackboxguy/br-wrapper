@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Runbook, host-written 2026-11-27; not yet run |
+| Status | Runbook, host-written 2026-11-27, accepted by Fable with step 0a and the step-3 attribution table added; not yet run |
 | Code under test | br-wrapper `b57ab9c`, `14f29b2`, `51c6cb0` (bridge 0.2.0, fpd-ctl); display-hub `dc825f8` (`panel_power` in the state cache) |
 | Rig | a reflashed rig (the owner's new image) with the NUC on USB. Service profile first (Pi as source, today's 14.6" cabling); the pc-source checks need the NUC's DP connected (marked **DP**) |
 | Contract | `docs/hid-control-protocol.md`; plan `docs/usb-phase2-plan.md` §8 part C |
@@ -13,7 +13,51 @@ USB cable back-powers the Pi. Every check records its command output under
 
 Shell names below: `PI$` = ssh to the Pi as `pi`; `NUC$` = the NUC; `HOST$` = this workstation.
 
-## 0. Before installing: what the image runs, and the reference replies
+## 0. Before installing: the image itself, then the reference replies
+
+### 0a. The image is right (first build with the new hooks)
+
+Nothing installed yet. **A mismatch here is a hook problem: report it to Fable and stop; part C
+does not start.**
+
+```sh
+PI$ cd /var/lib/micropanel/fpd-partc 2>/dev/null || { sudo mkdir -p /var/lib/micropanel/fpd-partc && sudo chown pi: /var/lib/micropanel/fpd-partc && cd /var/lib/micropanel/fpd-partc; }
+PI$ {
+  echo "== units"; for u in display-hub display-hub-web als-dimmer fpd-usb-bridge fpd-hid-bridge fpd-usb-dhcp fpd-usb-firewall qt-demo-launcher; do
+      echo "$u enabled=$(systemctl is-enabled $u 2>&1) active=$(systemctl is-active $u)"; done
+  echo "== failed"; systemctl --failed --no-legend
+  echo "== display-hub-web process"; P=$(systemctl show -p MainPID --value display-hub-web)
+      ps -o user=,comm= -p $P; grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb)' /proc/$P/status
+  echo "== group"; getent group display-hub
+  echo "== socket"; stat -c '%U:%G %a %n' /run/display-hub/display-hub.sock
+  echo "== als-dimmer transport"; sudo /home/pi/display-hub/bin/display-hub-mode.sh status
+      ls /etc/systemd/system/als-dimmer.service.d/ 2>&1
+  echo "== dip-switch P2"; D=$(systemctl show -p ExecStart --value dip-switch-resolution | grep -o '/[^ ;]*dip-switch-resolution.sh' | head -1)
+      echo "$D"; grep -c 'FLASH_LOCK=/tmp/target-flash.lock' "$D"; journalctl -b -u dip-switch-resolution | grep -iE 'lock|already running|cold re-init' | head -5
+  echo "== bridge"; journalctl -b -u fpd-hid-bridge | grep -m1 'fpd-hid-bridge 0'
+  echo "== service port"; grep -H SERVICE_PORT /etc/default/fpd-hid-bridge /var/lib/micropanel/fpd-hid-bridge.conf 2>&1
+      /home/pi/micropanel/bin/fpd-bridge-mode.sh get; /home/pi/micropanel/bin/fpd-bridge-mode.sh profile
+} > 0a-image.txt 2>&1; cat 0a-image.txt
+NUC$ curl -s -o /dev/null -w '%{http_code}\n' http://10.83.83.1/ ; curl -s http://10.83.83.1/api/v1/session
+HOST$ curl -s -o /dev/null -w '%{http_code}\n' http://<rig-lan-ip>/
+```
+**Must show:**
+
+| Item | Expected |
+|---|---|
+| display-hub, display-hub-web, als-dimmer | enabled, active |
+| fpd-usb-bridge, fpd-hid-bridge, fpd-usb-dhcp, fpd-usb-firewall | enabled; active in Pi mode (service port on by default) and in external mode; qt-demo-launcher active in Pi mode only |
+| failed units | none |
+| display-hub-web | user `pi`; `CapEff` and `CapAmb` = `0000000000000400` (cap_net_bind_service only), `CapPrm` the same |
+| group | `display-hub:x:<gid>:pi` |
+| socket | `root:display-hub 660 /run/display-hub/display-hub.sock` |
+| als-dimmer | direct mode: `display-hub-mode.sh status` reports no drop-in and a direct-I2C transport line; no `20-display-hub.conf` in `als-dimmer.service.d` (`ALS_DIMMER_HUB_MODE=0`) |
+| dip-switch-resolution.sh | the P2 version: the `FLASH_LOCK=/tmp/target-flash.lock` count is 1; the journal shows the lock taken for a cold re-init, or "already running" on a warm boot |
+| bridge | `fpd-hid-bridge 0.2.0-pre (service)` (the image's br-wrapper is 5d6c168) |
+| service port | no `FPD_SERVICE_PORT` line in either file; mode `pi`, profile `service` |
+| web page | 200 from the NUC (`/api/v1/session` zone trusted) and from the LAN (login zone) |
+
+### 0b. The reference replies
 
 The image carries bridge 0.2.0-pre (5d6c168: direct I²C for channel 0) and display-hub without
 `dc825f8`. Its channel-0 replies are the reference for S9.
@@ -76,9 +120,30 @@ NUC$ for i in $(seq 30); do sudo $F info; sudo $F power; sudo $F hub thermal.rea
 PI$  stop the trace; echo 0 into both enable files
 PI$  awk '{print $1}' i2c-trace.txt | sed 's/-[0-9]*$//' | sort | uniq -c
 ```
-**Must show:** no line from `fpd-hid-bridge` (the task name in the trace's first column); the
-bridge's traffic appears under display-hub's bus worker. Writes to 0x66 / 0x67 / 0x1E come from
-`display-hub`, `als-dimmer`, `disptool` only.
+Count per task and address (the trace's first column is `task-pid`; `a=` is the 7-bit address
+in hex):
+```sh
+PI$ awk '{t=$1; sub(/-[0-9]+$/,"",t); for(i=1;i<=NF;i++) if($i ~ /^a=/) print t, $i}' i2c-trace.txt | sort | uniq -c | sort -rn
+```
+**Must show: no line at all from `fpd-hid-bridge`** (or any task name starting `fpd-`). The
+bridge's requests run on display-hub's bus worker, task **`dhub-main`**. On the image als-dimmer is
+in **direct mode** (`ALS_DIMMER_HUB_MODE=0`), so its own transactions appear next to dhub-main's
+under its own name. They are not the bridge's. Expected tasks per address:
+
+| Address | Device | Expected tasks (direct mode) | Of these, from the NUC's loop |
+|---|---|---|---|
+| 0x1D | FPGA legacy | `als-dimmer` (backlight, ALS, legacy privacy film), `dhub-main` | `dhub-main`: display.get_info's FPGA reads |
+| 0x1E | FPGA new | `als-dimmer` (LD, privacy film, white point), `dhub-main` | `dhub-main`: display.get_info's FPGA reads (whichever slave the display has) |
+| 0x66 | IOC | `als-dimmer` (privacy light 0x0202, thermal 0x1002), `disptool` (Stream Deck pollers, about 14 transfers/s), `dhub-main` | `dhub-main`: version page, panel power 0x0100, thermal.read 0x1002 |
+| 0x67 | 983_manager | `disptool` (if a poller reads it), `dhub-main` | `dhub-main`: display.get_info's version page |
+| 0x18, 0x2C, 0x48 | serializer, deserializer, touch | kernel threads (`irq/...`, `kworker/...`, the hh983 and himax drivers) | none |
+
+- Run the same 60 s once more **without** the NUC loop: dhub-main's count must drop to (near)
+  zero, which ties dhub-main's traffic to the bridge's requests.
+- **If hub mode is wanted for a check** (so that all FPGA and IOC traffic except disptool's runs on
+  dhub-main): `sudo /home/pi/display-hub/bin/display-hub-mode.sh enable`, run the check,
+  `sudo /home/pi/display-hub/bin/display-hub-mode.sh disable`, and confirm with `status` that
+  als-dimmer is back on direct I²C. Both only touch `/etc/systemd/system` in the tmpfs overlay.
 
 ## 4. Channel 2: allowlist and limits
 
