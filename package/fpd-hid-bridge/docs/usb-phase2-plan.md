@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Revision 2: Fable review applied (M1, M3, M4, S1, S2, S9; §10) |
+| Status | Revision 2.1: Fable review applied (M1, M3, M4, S1, S2, S9) plus the rig finding on the limits (§10); wire contract in `docs/hid-control-protocol.md` |
 | Date | 2026-11-27 |
 | Builds on | fpd-hid-bridge 0.1.0 (`README.md`): USB-C HID gadget for an external PC source |
 | Depends on | display-hub phase 1 (`display-hub/docs/protocol.md` v1) for part C only |
@@ -263,8 +263,10 @@ as it is.
 - [ ] **Boot gate (review M1).** A cold boot traced from power-on (`display-hub/tests/rig/boot-trace.sh`),
   with a host polling `fpd-ctl info` in a loop. Required: no hub transaction between "als-dimmer
   stopped for the re-init" and its restart.
-- [ ] Bridge limits: a host loop of `fpd-ctl info` and channel-2 reads. The kernel I²C trace shows at
-  most one `display.get_info` per 10 s. With `/tmp/target-flash.lock` held, `fpd-ctl` reports busy
+- [ ] **Bridge limits (load-bearing, see §10):** for 60 s, a host sends every bus-causing request as
+  fast as it can over channels 0, 1 and 2. Counting `dhub-main` transactions in the kernel I²C trace,
+  it causes at most one `display.get_info` per 10 s, one read per semantic command per 2 s, one
+  `get_ld_status` per 2 s, and the rate-limited writes (`hid-control-protocol.md` §7). With `/tmp/target-flash.lock` held, `fpd-ctl` reports busy
   and the bridge log shows no retry loop.
 - [ ] Channel 2 refuses `fpga.*`, `ioc.*`, `reg.*` and `hub.get_trace`, both in the unit test and on
   the rig with the hub's `engineering` set to true.
@@ -313,3 +315,18 @@ Fable's review of revision 1 (commit 39a1dd8), 2026-11-27:
 | S9: channel-0 shapes, `null` parts | C2 |
 
 Fable's answers to §9: 1, 2, 3 agreed; 4 changed (S1); 5 agreed with M3; 6 fine as an opt-in.
+
+**Rig finding from P1 + P2 (Fable, 2026-11-27, 12.3" rig).** It makes the C2 limits a hard
+requirement.
+- With a client asking the hub for `display.get_info` twice per second after the boot re-init
+  (about 26 extra reads per second on 0x1E, 0x66 and 0x67), 2 of 6 cold boots logged
+  `hh983-serializer: 988 unreachable over the back channel (port-0 I2C block gone, class W, loss #1)`
+  at 30.4 s, when streamdeck-ctrl's disptool pollers start.
+- One request per 10 s: 0 of 4. No client: 0 of 7.
+- P1 and P2 hold on 10 cold boots: the bus reserved at about 7.0-7.3 s and released at 22.4-23.0 s,
+  with every hub request in between answered busy.
+- als-dimmer `62bbe54` fixes M3 (no zone side effect with lux < 0) and S7 (backlight rewritten
+  after a display power cycle).
+- **Added test (§8):** a host that sends every bus-causing request as fast as it can for 60 s,
+  over channels 0, 1 and 2, must cause no more hub transactions than C2 allows. Count `dhub-main`
+  transactions in a kernel I²C trace.
