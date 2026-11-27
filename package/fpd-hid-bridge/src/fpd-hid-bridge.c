@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <pthread.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
@@ -38,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BRIDGE_VERSION "0.1.0"
+#define BRIDGE_VERSION "0.2.0-pre"
 
 #define MAX_CONTACTS 10
 #define TOUCH_REPORT_ID 1
@@ -62,6 +63,8 @@ struct opts {
 	int width_mm, height_mm;
 	int swap_xy, invert_x, invert_y;
 	int no_grab;
+	int no_touch;
+	const char *profile;
 	int verbose;
 };
 
@@ -73,9 +76,19 @@ static struct opts o = {
 	.i2c_dev = "/dev/i2c-1",
 	.width_mm = 323,
 	.height_mm = 182,
+	.profile = "pc-source",
 };
 
 static volatile sig_atomic_t stop;
+/* Set when a hidg node reports the gadget gone (ENODEV, ESHUTDOWN, EPIPE): the bridge exits 1
+ * and systemd's Restart=on-failure brings it back on the re-created gadget (0.1.0 kept stale
+ * fds after a manual fpd-usb-gadget.sh down/up and stopped answering). */
+static volatile sig_atomic_t fatal;
+
+static int gadget_gone(int err)
+{
+	return err == ENODEV || err == ESHUTDOWN || err == EPIPE;
+}
 
 static void logf_(const char *fmt, ...)
 {
@@ -462,7 +475,13 @@ static int ctrl_send(int fd, int ch, int seq, const char *msg, size_t len)
 			return -1;
 		}
 		if (write(fd, r, sizeof(r)) != sizeof(r)) {
-			LOG("ctrl: write: %s", strerror(errno));
+			if (gadget_gone(errno) && !fatal) {
+				LOG("ctrl: write: %s: the gadget is gone, exiting", strerror(errno));
+				fatal = 1;
+				stop = 1;
+			} else {
+				LOG("ctrl: write: %s", strerror(errno));
+			}
 			return -1;
 		}
 		off += k;
@@ -660,13 +679,14 @@ static void bridge_cmd(int cfd, int seq, const char *msg, const struct touch *t)
 			    "\"display_type\":\"%s\",\"touch\":{\"contacts\":%d,"
 			    "\"max_x\":%d,\"max_y\":%d,\"width_mm\":%d,\"height_mm\":%d},"
 			    "\"serializer\":{\"config_mode\":%ld,\"unique_id3\":%ld,"
-			    "\"mask_id_rev\":%ld},\"display_mcu\":%s,\"ser_mcu\":%s}}",
+			    "\"mask_id_rev\":%ld},\"display_mcu\":%s,\"ser_mcu\":%s,"
+			    "\"profile\":\"%s\"}}",
 			    BRIDGE_VERSION, dt, t ? t->slots : 0,
 			    t ? out_max_x(t) : 0, t ? out_max_y(t) : 0,
 			    o.width_mm, o.height_mm, read_param("config_mode"),
 			    read_param("ser_unique_id3"), read_param("ser_mask_id_rev"),
 			    fmt_mcu_version(ADDR_DISP_MCU, v1, sizeof(v1)),
-			    fmt_mcu_version(ADDR_983_MCU, v2, sizeof(v2)));
+			    fmt_mcu_version(ADDR_983_MCU, v2, sizeof(v2)), o.profile);
 	} else if (!strcmp(cmd, "link_status")) {
 		ctrl_replyf(cfd, CH_BRIDGE, seq,
 			    "{\"status\":\"success\",\"data\":{\"dp_kick_count\":%ld,"
@@ -793,6 +813,8 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch *t)
 	while ((n = read(cfd, r, sizeof(r))) > 0) {
 		size_t k;
 
+		if (stop)
+			return;
 		if (n < CTRL_HDR_LEN)
 			continue;
 		k = r[3];
@@ -819,6 +841,42 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch *t)
 			ctrl_handle(cfd, m, t);
 		}
 	}
+	if (n < 0 && gadget_gone(errno) && !fatal) {
+		LOG("ctrl: read: %s: the gadget is gone, exiting", strerror(errno));
+		fatal = 1;
+		stop = 1;
+	}
+}
+
+/* ---- control thread: all control work off the touch path (review R1). The touch loop in
+ * main() never waits for a control request (the als-dimmer tunnel alone may take 2 s). The
+ * thread reads only the touch geometry, which main() writes once before starting it. */
+struct ctrl_ctx { int cfd; const struct touch *t; };
+
+static void *ctrl_thread(void *arg)
+{
+	struct ctrl_ctx *cx = arg;
+	struct msgbuf *m = calloc(1, sizeof(*m));
+
+	if (!m) {
+		LOG("ctrl: out of memory");
+		return NULL;
+	}
+	while (!stop) {
+		struct pollfd p = { .fd = cx->cfd, .events = POLLIN };
+		int r = poll(&p, 1, 1000);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			LOG("ctrl: poll: %s", strerror(errno));
+			break;
+		}
+		if (r > 0 && (p.revents & (POLLIN | POLLERR | POLLHUP)))
+			ctrl_read(cx->cfd, m, cx->t);
+	}
+	free(m);
+	return NULL;
 }
 
 /* ------------------------------------------------------------------- main */
@@ -839,6 +897,8 @@ static void usage(const char *p)
 		"  --width-mm=N --height-mm=N   active area (default 323 x 182)\n"
 		"  --swap-xy --invert-x --invert-y\n"
 		"  --no-grab               leave the touch device to local readers too\n"
+		"  --no-touch              control only: no touch device, no touch gadget node (service profile)\n"
+		"  --profile=NAME          pc-source | service, reported by get_info (default pc-source)\n"
 		"  -v                      verbose\n", p);
 }
 
@@ -863,13 +923,16 @@ int main(int argc, char **argv)
 		{ "invert-x", no_argument, 0, 13 },
 		{ "invert-y", no_argument, 0, 14 },
 		{ "no-grab", no_argument, 0, 15 },
+		{ "no-touch", no_argument, 0, 16 },
+		{ "profile", required_argument, 0, 17 },
 		{ "help", no_argument, 0, 'h' },
 		{ 0, 0, 0, 0 }
 	};
 	struct touch t;
 	struct desc d;
-	struct msgbuf *m;
-	int c, tfd = -1, cfd = -1, have_touch;
+	struct ctrl_ctx cx;
+	pthread_t ctid;
+	int c, tfd = -1, cfd = -1, have_touch, have_ctrl_thread = 0;
 	uint8_t rep[1 + 6 * MAX_CONTACTS + 3];
 
 	while ((c = getopt_long(argc, argv, "vh", lo, NULL)) != -1) {
@@ -889,6 +952,8 @@ int main(int argc, char **argv)
 		case 13: o.invert_x = 1; break;
 		case 14: o.invert_y = 1; break;
 		case 15: o.no_grab = 1; break;
+		case 16: o.no_touch = 1; break;
+		case 17: o.profile = optarg; break;
 		case 'v': o.verbose = 1; break;
 		default: usage(argv[0]); return c == 'h' ? 0 : 2;
 		}
@@ -898,7 +963,9 @@ int main(int argc, char **argv)
 		build_ctrl_desc(&d);
 		return fwrite(d.b, 1, d.n, stdout) == (size_t)d.n ? 0 : 1;
 	}
-	have_touch = touch_open(&t) == 0;
+	memset(&t, 0, sizeof(t));
+	t.fd = -1;
+	have_touch = !o.no_touch && touch_open(&t) == 0;
 	if (print == P_TOUCH || print == P_LEN) {
 		if (!have_touch)
 			return 1;
@@ -917,23 +984,30 @@ int main(int argc, char **argv)
 	if (have_touch && !o.no_grab && ioctl(t.fd, EVIOCGRAB, 1) < 0)
 		LOG("touch: EVIOCGRAB: %s (local readers keep receiving touches)",
 		    strerror(errno));
-	tfd = open(o.hidg_touch, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-	if (tfd < 0)
-		LOG("%s: %s (touch disabled)", o.hidg_touch, strerror(errno));
+	if (!o.no_touch) {
+		tfd = open(o.hidg_touch, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		if (tfd < 0)
+			LOG("%s: %s (touch disabled)", o.hidg_touch, strerror(errno));
+	}
 	cfd = open(o.hidg_ctrl, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (cfd < 0)
 		LOG("%s: %s (control disabled)", o.hidg_ctrl, strerror(errno));
 	if (tfd < 0 && cfd < 0)
 		return 1;
-	m = calloc(1, sizeof(*m));
-	if (!m)
-		return 1;
-	LOG("fpd-hid-bridge %s: touch %s, control %s", BRIDGE_VERSION,
-	    have_touch && tfd >= 0 ? "on" : "off", cfd >= 0 ? "on" : "off");
+	LOG("fpd-hid-bridge %s (%s): touch %s, control %s", BRIDGE_VERSION, o.profile,
+	    o.no_touch ? "not used" : have_touch && tfd >= 0 ? "on" : "off", cfd >= 0 ? "on" : "off");
+	if (cfd >= 0) {
+		cx.cfd = cfd;
+		cx.t = have_touch ? &t : NULL;
+		if (pthread_create(&ctid, NULL, ctrl_thread, &cx) == 0)
+			have_ctrl_thread = 1;
+		else
+			LOG("ctrl: cannot start the control thread (control disabled)");
+	}
 
 	while (!stop) {
-		struct pollfd p[3];
-		int np = 0, it = -1, ih = -1, ic = -1;
+		struct pollfd p[2];
+		int np = 0, it = -1, ih = -1;
 
 		if (have_touch && tfd >= 0) {
 			it = np;
@@ -942,10 +1016,6 @@ int main(int argc, char **argv)
 				ih = np;
 				p[np++] = (struct pollfd){ .fd = tfd, .events = POLLOUT };
 			}
-		}
-		if (cfd >= 0) {
-			ic = np;
-			p[np++] = (struct pollfd){ .fd = cfd, .events = POLLIN };
 		}
 		/*
 		 * While the host is not reading (suspended, unplugged) POLLOUT
@@ -974,6 +1044,10 @@ int main(int argc, char **argv)
 				t.sent++;
 			} else if (w < 0 && errno == EAGAIN) {
 				t.eagain++;
+			} else if (w < 0 && gadget_gone(errno)) {
+				LOG("touch: write: %s: the gadget is gone, exiting", strerror(errno));
+				fatal = 1;
+				stop = 1;
 			} else {
 				t.werr++;
 				DBG("touch: write: %s", w < 0 ? strerror(errno) : "short");
@@ -990,11 +1064,12 @@ int main(int argc, char **argv)
 					    t.frames, t.sent, t.eagain, t.werr);
 			}
 		}
-		if (ic >= 0 && (p[ic].revents & POLLIN))
-			ctrl_read(cfd, m, have_touch ? &t : NULL);
 	}
+	stop = 1;
+	if (have_ctrl_thread)
+		pthread_join(ctid, NULL);   /* within 1 s, plus a request in flight (<= 3 s) */
 	if (have_touch)
 		ioctl(t.fd, EVIOCGRAB, 0);
-	LOG("fpd-hid-bridge: exit");
-	return 0;
+	LOG("fpd-hid-bridge: exit%s", fatal ? " (gadget gone)" : "");
+	return fatal ? 1 : 0;
 }

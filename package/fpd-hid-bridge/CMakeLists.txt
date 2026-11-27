@@ -1,12 +1,16 @@
 # fpd-hid-bridge: Pi4 USB-C HID bridge for a remote display fed by an external PC
 cmake_minimum_required(VERSION 3.10)
 
-project(fpd-hid-bridge VERSION 0.1.0 LANGUAGES C)
+project(fpd-hid-bridge VERSION 0.2.0 LANGUAGES C)
 include(GNUInstallDirs)
 
 add_executable(fpd-hid-bridge src/fpd-hid-bridge.c)
 target_compile_options(fpd-hid-bridge PRIVATE -Wall -Wextra)
 set_target_properties(fpd-hid-bridge PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+# The control channel runs on its own thread, off the touch path (docs/hid-control-protocol.md §7.1).
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(fpd-hid-bridge PRIVATE Threads::Threads)
 
 set(FPD_BIN_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}")
 set(FPD_SHARE_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge")
@@ -20,7 +24,7 @@ install(PROGRAMS
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-foreach(unit fpd-usb-bridge.service fpd-hid-bridge.service fpd-usb-dhcp.service qt-demo-launcher-video-source.conf)
+foreach(unit fpd-usb-bridge.service fpd-hid-bridge.service fpd-usb-dhcp.service fpd-usb-firewall.service qt-demo-launcher-video-source.conf)
     configure_file(systemd/${unit}.in ${CMAKE_CURRENT_BINARY_DIR}/${unit} @ONLY)
 endforeach()
 
@@ -29,6 +33,7 @@ if(NOT DEFINED INSTALL_SYSTEMD_SERVICES OR INSTALL_SYSTEMD_SERVICES)
         ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-bridge.service
         ${CMAKE_CURRENT_BINARY_DIR}/fpd-hid-bridge.service
         ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-dhcp.service
+        ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-firewall.service
         DESTINATION lib/systemd/system
     )
 endif()
@@ -40,6 +45,7 @@ install(FILES
     README.md
     host/70-fpd-hid-bridge.rules
     etc/90-fpd-usb0.conf
+    etc/fpd-usb0.nft
     DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge
 )
 install(PROGRAMS host/fpd-ctl DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge)

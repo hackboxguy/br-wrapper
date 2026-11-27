@@ -22,7 +22,10 @@ import sys
 import time
 
 VID, PID = 0x1D6B, 0x0104
-CTRL_IFACE = "1.1"          # interface 1 of the gadget's configuration
+# The control interface is found by its report descriptor, not by its interface number (that
+# changed in 0.2.0: control 0, NCM 1-2, touch 3; 0.1.0 had touch 0, control 1):
+# Usage Page (Vendor 0xFF00) 06 00 FF, Usage 1 09 01, at the start of the descriptor.
+CTRL_DESC_PREFIX = bytes([0x06, 0x00, 0xFF, 0x09, 0x01])
 REPORT_LEN = 64
 HDR = 4
 PAYLOAD = REPORT_LEN - HDR
@@ -31,7 +34,7 @@ CH_BRIDGE, CH_ALS = 0, 1
 
 
 def find_node():
-    for d in glob.glob("/sys/class/hidraw/hidraw*"):
+    for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         dev = os.path.realpath(os.path.join(d, "device"))
         name = os.path.basename(dev)              # 0003:1D6B:0104.000N
         parts = name.split(":")
@@ -41,10 +44,14 @@ def find_node():
             vid, pid = int(parts[1], 16), int(parts[2].split(".")[0], 16)
         except ValueError:
             continue
-        # the USB interface directory is the parent, e.g. 1-8:1.1
-        iface = os.path.basename(os.path.dirname(dev))
-        if (vid, pid) == (VID, PID) and iface.endswith(":" + CTRL_IFACE):
-            return "/dev/" + os.path.basename(d)
+        if (vid, pid) != (VID, PID):
+            continue
+        try:
+            with open(os.path.join(d, "device", "report_descriptor"), "rb") as f:
+                if f.read(len(CTRL_DESC_PREFIX)) == CTRL_DESC_PREFIX:
+                    return "/dev/" + os.path.basename(d)
+        except OSError:
+            continue
     return None
 
 

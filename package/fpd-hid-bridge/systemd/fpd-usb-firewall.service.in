@@ -1,0 +1,17 @@
+[Unit]
+Description=FPD remote display: firewall for the USB network link (usb0: only ssh, the web UI, DHCP, ICMP)
+Documentation=file://@FPD_DOC_DIR@/README.md
+# Up and down with the gadget (WantedBy below), also on a video-source switch.
+BindsTo=fpd-usb-bridge.service
+After=fpd-usb-bridge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh usb-wanted
+ExecCondition=@FPD_BIN_DIR@/fpd-usb-gadget.sh ncm-enabled
+ExecStart=/usr/sbin/nft -f @FPD_SHARE_DIR@/fpd-usb0.nft
+ExecStop=-/usr/sbin/nft delete table inet fpd_usb0
+
+[Install]
+WantedBy=fpd-usb-bridge.service

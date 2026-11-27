@@ -8,7 +8,7 @@ After=fpd-usb-bridge.service dip-switch-resolution.service
 
 [Service]
 Type=simple
-ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh is-external
+ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh usb-wanted
 ExecCondition=@FPD_BIN_DIR@/fpd-usb-gadget.sh ncm-enabled
 # One lease (/30), no DNS (--port=0), empty router and DNS options: the host
 # never routes or resolves through the Pi. --bind-dynamic follows usb0 when the

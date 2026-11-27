@@ -1,50 +1,73 @@
 # fpd-hid-bridge
 
-Lets an external PC drive the remote display behind the 983HH board while the
-Pi4 keeps owning the I²C side. The PC's DP output goes into the 983's DP input
-(the Pi's HDMI stays disconnected). The Pi4's USB-C port, connected to the PC,
-becomes a USB HID device with two interfaces:
+The Pi4's USB-C port becomes a USB device for the computer plugged into it. The Pi keeps owning
+the I²C side of the 983HH remote display. The Pi is powered from the 983HH board's 40-pin header,
+so the gadget reports itself self-powered.
 
-| Interface | Pi node | PC sees | Carries |
-| --- | --- | --- | --- |
-| 0 | `/dev/hidg0` | a touch screen (`hid-multitouch`, `/dev/input/eventN`) | the himax touches, up to 10 contacts, coordinates as the panel reports them |
-| 1 | `/dev/hidg1` | `/dev/hidrawN` (vendor page `0xFF00`) | JSON commands: the bridge's own and als-dimmer's |
+There are two profiles, chosen by the video-source mode (below):
 
-No driver is needed on the PC. USB ID `1d6b:0104` (Linux Foundation
-multifunction composite gadget): an internal proof of concept, not a product
-ID. The Pi is powered from the 983HH board's 40-pin header, so the gadget
-reports itself self-powered.
+| Interface | Pi node | Host sees | `pc-source` | `service` |
+| --- | --- | --- | --- | --- |
+| 0 | `/dev/hidgN` | `/dev/hidrawN`, vendor page `0xFF00` | the control channel (JSON) | the same |
+| 1-2 | `usb0` | a CDC-NCM network link: Pi `10.83.83.1/30`, host `10.83.83.2` (DHCP, no gateway, no DNS) | yes | yes |
+| 3 | `/dev/hidgM` | a touch screen (`hid-multitouch`) | the himax touches, up to 10 contacts | **absent** |
+
+- **`pc-source`:** an external PC feeds the 983's DP input and gets touch, control and the network
+  link (the web UI at `http://10.83.83.1/`).
+- **`service`:** the Pi is the video source and a service laptop gets control and the network link.
+  The Pi's own apps keep the touch.
+- **Identity:** `1d6b:0104` (Linux Foundation multifunction composite gadget; an internal proof of
+  concept, not a product ID). bcdDevice is 0x0200 `pc-source` or 0x0201 `service`, the serial is
+  `<pi-serial>-pc` or `-svc`, and the product is `FPD Remote Display (<display type>, <profile>)`.
+- **Interface numbers changed in 0.2.0** (0.1.0: touch 0, control 1). Hosts find the control
+  interface by its report descriptor (`fpd-ctl` does), never by number. The wire protocol is in
+  `docs/hid-control-protocol.md`.
 
 ## Video-source mode
 
 `fpd-bridge-mode.sh` chooses who feeds the display:
 
-| Mode | Video | qt-demo-launcher | USB-C gadget, bridge |
+| Mode | Video | qt-demo-launcher | USB-C gadget |
 | --- | --- | --- | --- |
-| `pi` (default) | the Pi's HDMI | runs | off |
-| `external` | a PC's DP output | does not start | on |
+| `pi` (default) | the Pi's HDMI | runs, owns touch | off; with `FPD_SERVICE_PORT=1`, the `service` profile |
+| `external` | a PC's DP output | does not start | the `pc-source` profile |
 
 ```sh
-fpd-bridge-mode.sh get
+fpd-bridge-mode.sh get              # pi | external
 fpd-bridge-mode.sh set external     # switches now, and at every boot after
 fpd-bridge-mode.sh set pi
 fpd-bridge-mode.sh toggle
+fpd-bridge-mode.sh profile          # pc-source | service | none
+fpd-bridge-mode.sh usb-wanted       # exit 0 when the gadget should be up
 ```
 
-The mode is stored in `/var/lib/micropanel/video-source` (data partition: it
-survives reboots and A/B updates). With no file the mode is `pi`, so an image
-or a device that never used this behaves exactly as before. Nothing in
-`config.txt` changes: the dwc2 controller is put in peripheral mode at runtime
-(`dtoverlay dwc2 dr_mode=peripheral`) by `fpd-usb-gadget.sh up`, and only in
-`external` mode. The display type, the hh983 configuration and the RH850's
-init are the same in both modes.
+- **Where the mode lives:** `/var/lib/micropanel/video-source` (data partition: it survives reboots
+  and A/B updates). With no file the mode is `pi`, and with the default `FPD_SERVICE_PORT=0` a
+  device behaves exactly as before this package.
+- **One switch at a time:** `set` takes `/run/fpd-bridge-mode.lock` (flock, waits up to 60 s), so the
+  web page and the Stream Deck key cannot interleave. It stops the USB units, writes the mode,
+  stops or starts the launcher, and starts the USB units if `usb-wanted`.
+- **Nothing in `config.txt` changes.** `fpd-usb-gadget.sh up` puts the dwc2 controller in
+  peripheral mode at runtime.
 
-Units: `fpd-usb-bridge.service` (the gadget, oneshot) and
-`fpd-hid-bridge.service` (the daemon); both have
-`ExecCondition=fpd-bridge-mode.sh is-external`. `qt-demo-launcher.service`
-gets the drop-in `qt-demo-launcher-video-source.conf`
-(`ExecCondition=... is-pi`), because in `external` mode the bridge takes the
-touch device exclusively (`EVIOCGRAB`).
+**Units.** All four have `ExecCondition=fpd-bridge-mode.sh usb-wanted`. The last two are
+`WantedBy=`/`BindsTo=` the gadget unit, so they come and go with it.
+
+| Unit | What it is |
+| --- | --- |
+| `fpd-usb-bridge.service` | the gadget (oneshot) |
+| `fpd-hid-bridge.service` | the daemon |
+| `fpd-usb-dhcp.service` | dnsmasq on `usb0` only |
+| `fpd-usb-firewall.service` | `fpd-usb0.nft` |
+
+All four are ordered after `dip-switch-resolution.service`, so nothing starts during the RH850 cold
+re-init. `qt-demo-launcher.service` gets the drop-in `qt-demo-launcher-video-source.conf`
+(`ExecCondition=... is-pi`).
+
+**The network link's firewall** (`fpd-usb0.nft`, table `inet fpd_usb0`, only `iifname "usb0"`):
+- **Open:** ssh 22, the web UI 80, DHCP 67, ICMP/ICMPv6. Everything else from the host is refused.
+- **Stateless, no connection tracking:** a TCP SYN without ACK is dropped, and so is other UDP.
+  Replies to connections the Pi opened pass.
 
 ## Control channel
 
@@ -69,20 +92,50 @@ The bridge's I²C access is limited to the display MCU (`0x66`) and the 983HH
 MCU (`0x67`); the serializer, deserializer and touch controller stay with
 their kernel drivers.
 
+## Threads (0.2.0)
+
+Touch must never wait for a control request: the als-dimmer tunnel alone can take 2 s, and a
+hub call 2.5 s (`docs/hid-control-protocol.md` §7.1). So the bridge has two threads.
+- **The main thread** runs the touch loop: evdev in, touch hidg out, `poll` with a 1 s timeout. It
+  is the same loop as 0.1.0.
+- **The control thread** owns the control hidg node and the backend sockets.
+
+Rules, checked in review:
+1. **The control thread never touches the touch fds or the evdev device.** It reads only the touch
+   geometry (slots, ranges), which the main thread writes once before starting it.
+2. **No shared lock at all,** so the main thread can never block on something the control thread
+   holds.
+3. **Every blocking call in the control thread has a timeout:** `poll` 1 s, a reply fragment 1 s,
+   als-dimmer 2 s.
+4. **SIGTERM** sets a flag that both threads check at least once a second. The main thread then
+   joins the control thread, which finishes the request in flight (at most 3 s) and exits.
+5. **A hidg read or write that fails with ENODEV, ESHUTDOWN or EPIPE** (the gadget was removed
+   under the daemon) makes the bridge exit 1, and `Restart=on-failure` starts it on the new gadget.
+
+A thread rather than a non-blocking state machine, because the backend calls are request/reply
+code that is simplest and easiest to test written as blocking calls with timeouts.
+
 ## Options
 
 `FPD_BRIDGE_OPTS` in `/etc/default/fpd-hid-bridge` or
 `/var/lib/micropanel/fpd-hid-bridge.conf` (persistent) overrides the
 per-display defaults from `fpd-bridge-opts.sh` (active area in mm). The same
 options build the touch descriptor and run the daemon. `--swap-xy`,
-`--invert-x`, `--invert-y` rotate the touch; `FPD_GADGET_NCM=1` adds a CDC-NCM
-network link for development. The gadget must be rebuilt after a change:
-`fpd-bridge-mode.sh set pi; fpd-bridge-mode.sh set external`.
+`--invert-x`, `--invert-y` rotate the touch.
+- `FPD_GADGET_NCM=0` drops the network link (default 1).
+- `FPD_SERVICE_PORT=1` offers the `service` profile in Pi mode (default 0).
+
+The gadget must be rebuilt after a change: run `fpd-bridge-mode.sh set` with the current mode
+again.
 
 ## PC side
 
-`share/fpd-hid-bridge/fpd-ctl` (Python 3, no dependencies) and
-`70-fpd-hid-bridge.rules` (access to the control node without sudo):
+`share/fpd-hid-bridge/fpd-ctl` (Python 3, no dependencies) and `70-fpd-hid-bridge.rules`
+(access without sudo).
+- **The rule** matches every hidraw node of the gadget, whatever the interface numbering, so the
+  touch interface's hidraw is readable by the seated user too. That's a POC trade-off.
+- **fpd-ctl** finds the control node by its report descriptor, so it works with 0.1.0 and 0.2.0
+  bridges.
 
 ```sh
 sudo cp 70-fpd-hid-bridge.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger

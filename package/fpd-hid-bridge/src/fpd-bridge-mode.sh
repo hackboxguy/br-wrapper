@@ -19,6 +19,29 @@
 set -u
 
 STATE=${FPD_VIDEO_SOURCE_FILE:-/var/lib/micropanel/video-source}
+# One switch at a time (the web page and the Stream Deck key can both start one). In /run, not
+# /tmp: no sticky-directory rules for root there.
+LOCK=${FPD_MODE_LOCK:-/run/fpd-bridge-mode.lock}
+USB_UNITS="fpd-usb-bridge.service fpd-hid-bridge.service"
+
+# FPD_SERVICE_PORT: 1 = offer the service profile (control + network, no touch) in Pi mode.
+service_port() {
+	v=0
+	for f in /etc/default/fpd-hid-bridge /var/lib/micropanel/fpd-hid-bridge.conf; do
+		[ -r "$f" ] || continue
+		x=$(sed -n 's/^[[:space:]]*FPD_SERVICE_PORT=["'"'"']*\([01]\).*/\1/p' "$f" | tail -n 1)
+		[ -n "$x" ] && v=$x
+	done
+	echo "$v"
+}
+
+usb_wanted() { [ "$(get_mode)" = external ] || [ "$(service_port)" = 1 ]; }
+
+profile() {
+	if [ "$(get_mode)" = external ]; then echo pc-source
+	elif [ "$(service_port)" = 1 ]; then echo service
+	else echo none; fi
+}
 
 get_mode() {
 	m=$(cat "$STATE" 2>/dev/null | tr -d '[:space:]')
@@ -28,17 +51,19 @@ get_mode() {
 	esac
 }
 
+# The USB units come down first and up last: the profile follows the mode. For external the
+# launcher stops before the gadget takes the touch device; for pi it starts after.
 apply() {
+	# shellcheck disable=SC2086
+	systemctl stop fpd-hid-bridge.service fpd-usb-bridge.service 2>/dev/null
 	case "$1" in
-	external)
-		systemctl stop qt-demo-launcher.service 2>/dev/null
-		systemctl start fpd-usb-bridge.service fpd-hid-bridge.service
-		;;
-	pi)
-		systemctl stop fpd-hid-bridge.service fpd-usb-bridge.service 2>/dev/null
-		systemctl start qt-demo-launcher.service
-		;;
+	external) systemctl stop qt-demo-launcher.service 2>/dev/null ;;
+	pi) systemctl start qt-demo-launcher.service ;;
 	esac
+	if usb_wanted; then
+		# shellcheck disable=SC2086
+		systemctl start $USB_UNITS
+	fi
 }
 
 set_mode() {
@@ -46,6 +71,11 @@ set_mode() {
 	pi | external) ;;
 	*) echo "usage: $0 set pi|external" >&2; exit 2 ;;
 	esac
+	exec 8>"$LOCK"
+	if ! flock -w 60 8; then
+		echo "fpd-bridge-mode: another switch is still running" >&2
+		exit 1
+	fi
 	mkdir -p "$(dirname "$STATE")"
 	tmp="$STATE.tmp.$$"
 	echo "$1" >"$tmp" && sync "$tmp" 2>/dev/null; mv -f "$tmp" "$STATE"
@@ -62,5 +92,7 @@ toggle)
 	;;
 is-pi) [ "$(get_mode)" = pi ] ;;
 is-external) [ "$(get_mode)" = external ] ;;
-*) echo "usage: $0 get|set pi|external|toggle|is-pi|is-external" >&2; exit 2 ;;
+usb-wanted) usb_wanted ;;
+profile) profile ;;
+*) echo "usage: $0 get|set pi|external|toggle|is-pi|is-external|usb-wanted|profile" >&2; exit 2 ;;
 esac
