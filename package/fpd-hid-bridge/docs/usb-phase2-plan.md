@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft for review |
+| Status | Revision 2: Fable review applied (M1, M3, M4, S1, S2, S9; §10) |
 | Date | 2026-11-27 |
 | Builds on | fpd-hid-bridge 0.1.0 (`README.md`): USB-C HID gadget for an external PC source |
 | Depends on | display-hub phase 1 (`display-hub/docs/protocol.md` v1) for part C only |
@@ -14,7 +14,8 @@
 ## 1. Goals
 
 1. **USB network link (NCM).** The host gets `10.83.83.2` from the Pi, and the Pi is `10.83.83.1`
-   (`fpd-display.local`). There is no gateway and no DNS, so the host never routes through the Pi.
+   (optional per-unit mDNS name, A2). There is no gateway and no DNS, so the host never routes
+   through the Pi.
 2. **Two gadget profiles, chosen by the video-source mode.** No extra switch or Stream Deck key is
    needed.
 
@@ -74,7 +75,12 @@
     instance.
 - **Knobs** (`/etc/default/fpd-hid-bridge`, `/var/lib/micropanel/fpd-hid-bridge.conf`):
   - `FPD_GADGET_NCM=1` is now the default. `0` drops NCM in both profiles.
-  - `FPD_SERVICE_PORT=1` (default). `0` = no gadget at all in Pi mode, the 0.1.0 behaviour.
+  - `FPD_SERVICE_PORT=0` (**default, review S1**) = no gadget at all in Pi mode, the 0.1.0
+    behaviour. `1` = the `service` profile in Pi mode.
+    - With it on, every Pi-source boot loads dwc2 (peripheral) and libcomposite and runs four more
+      units. That is a change to the setup that must not regress.
+    - The default flips to `1` only after the §8 Pi-mode regression list has passed on both rigs,
+      and the owner agrees.
   - `FPD_NCM_HOST_MAC_GLOBAL=0` (default). `1` = Android naming (A4).
 - **Fixed MACs**, derived from the Pi serial, so the host keeps one connection profile:
   - `dev_addr` = `02:` + 5 bytes of hash(serial) (locally administered)
@@ -97,8 +103,12 @@
   - `--port=0` disables DNS. The empty `router` and `dns-server` options mean no gateway and no DNS
     are offered.
   - The subnet is /30, with one host.
-- **mDNS:** `fpd-usb-mdns.service` runs `avahi-publish -a -R fpd-display.local 10.83.83.1`.
-  `avahi-utils` is already in the image.
+- **mDNS: not in the first cut (review S2).** The IP `10.83.83.1` is the way in.
+  - avahi-publish announces on every interface, and the rigs share one LAN (.169 and .196), so a
+    shared name like `fpd-display.local` would collide.
+  - If it is added later, the name is per unit: `fpd-display-<last 4 hex of the Pi serial>.local`,
+    published by `fpd-usb-mdns.service` with `avahi-publish -a -R`. `avahi-utils` is already in the
+    image.
   - Side effect: the Pi's LAN also hears this name, pointing at an unreachable address. That is
     harmless.
   - The IP is the primary way in and the name is a convenience.
@@ -113,7 +123,8 @@
 |---|---|---|
 | `fpd-usb-bridge.service` | `ExecCondition=is-external` | `ExecCondition=fpd-bridge-mode.sh usb-wanted`: true in external mode, and in Pi mode unless `FPD_SERVICE_PORT=0`. `ExecStart=fpd-usb-gadget.sh up` (profile from the mode) |
 | `fpd-hid-bridge.service` | `ExecCondition=is-external` | `ExecCondition=usb-wanted`. Runs `run-bridge`, which passes `--no-touch` in `service` |
-| `fpd-usb-dhcp.service`, `fpd-usb-mdns.service` | — | new. `BindsTo=`/`After=fpd-usb-bridge.service`, `ExecCondition` = NCM enabled |
+| `fpd-usb-dhcp.service` (and later `fpd-usb-mdns.service`) | — | new. `BindsTo=`/`After=fpd-usb-bridge.service`, `ExecCondition` = NCM enabled |
+| all fpd units | — | `After=dip-switch-resolution.service` (`Type=oneshot`, so after the RH850 cold re-init; review M1c) |
 | qt-demo-launcher drop-in | `ExecCondition=is-pi` | unchanged |
 
 - **`fpd-bridge-mode.sh set pi|external`** now stops the USB units, switches the mode, and starts
@@ -152,7 +163,7 @@
 |---|---|---|
 | 0 | bridge commands with the bridge's own I²C | bridge commands, **backed by display-hub**: the reply shapes of `get_info`, `link_status` and `panel_power` stay compatible. The bridge no longer opens `/dev/i2c-1` |
 | 1 | als-dimmer passthrough | unchanged |
-| 2 | — | **display-hub passthrough:** a hub protocol v1 request line in, the reply line out. The hub's own rules apply: no engineering access unless the hub enables it, and the bridge adds an allowlist of `hub.*`, `display.*`, `link.*`, `panel.*`, the `*.get` / `*.read` semantic reads, and later the semantic writes when the hub owns them |
+| 2 | — | **display-hub passthrough:** a hub protocol v1 request line in, the reply line out. The hub's own rules apply: no engineering access unless the hub enables it, and the bridge adds an allowlist of `hub.ping`, `hub.get_info`, `hub.get_capabilities`, `display.*`, `link.*`, `panel.*`, the `*.get` / `*.read` semantic reads, and later the semantic writes when the hub owns them. **Rule (review M4): the bridge refuses `fpga.*`, `ioc.*` (the device tier), `reg.*`, `hub.get_trace` and `hub.subscribe` on channel 2, whatever the hub's config says, with a unit test.** Subscriptions are channel 3's job |
 | 3 | — | **events (host → bridge: subscribe; bridge → host: unsolicited reports)** |
 
 **C1. Events (channel 3):**
@@ -161,7 +172,8 @@
 - The bridge then sends unsolicited reports with `seq` = 0, for example
   `{"event":"brightness","data":{"percent":42,"mode":"auto"}}`.
 - **Sources:**
-  - **als-dimmer:** no push API, so the bridge polls `get_status` once per second while a host
+  - **als-dimmer:** no push API, so the bridge polls `get_status` once per second, never
+    `get_ld_status`, while a host
     subscription exists, and sends changes only. This has the same cost argument as the web UI's
     polling (`webui-plan.md` §5.3).
   - **display-hub:** `device.state` and `fpga.reconfigured` through `hub.subscribe`, plus
@@ -169,7 +181,27 @@
 - **Why this matters:** AAOS needs it. When the brightness changes on the Stream Deck or the web
   page, the vehicle HAL must update the `DISPLAY_BRIGHTNESS` property so the system slider follows.
 
-**C2. Hub socket access:** the bridge runs as root today, so the hub's `root:root 0660` socket works
+**C2. Limits and busy (review M1, M4).** These are enforced in the bridge. A host on the USB link
+needs no login, so the bridge must protect the bus itself:
+
+| Limit | Value |
+|---|---|
+| Bus-causing requests in flight | one at a time, across channels 0 and 2. Another one is answered `busy` (`in_flight`) |
+| channel 0 `get_info` (now `display.get_info`, 13 reads) | at least 10 s between real reads. Inside that window, the cached reply with `age_s` |
+| channel 2 semantic reads (`als.read`, `thermal.read`, `ld.get`, `privacy_*.get`, `panel.get_power`) | at least 2 s per command between real reads; cached as above |
+| writes (`panel_power` on channel 0, `panel.set_power` on channel 2) | at most 2 per second |
+| hub `busy` (`flash_lock`) | passed to the host unchanged, plus a 5 s back-off in the bridge for all bus-causing requests. **No retry in the bridge** |
+
+**Prerequisite (review M1a, M1b):** the hub answers `busy` (`flash_lock`) for every semantic command
+that does I²C while `/tmp/target-flash.lock` is held, and `dip-switch-resolution.sh` holds that lock
+across the RH850 re-init. Both prerequisites are shared with the web UI (`webui-plan.md` §10 P1/P2).
+
+**Channel-0 compatibility (review S9).**
+- `display.get_info` returns `null` for a part that does not answer, rather than failing.
+- The 0.1.0 reply shapes of `get_info`, `link_status` and `panel_power` are compared field by field
+  in step 5. Any field that changes or disappears is listed and justified.
+
+**C3. Hub socket access:** the bridge runs as root today, so the hub's `root:root 0660` socket works
 as it is.
 
 ## 6. Part D: host side
@@ -218,6 +250,7 @@ as it is.
 4. **Use case B** on the 12.3" rig with a laptop: `service` profile, a lease, no touch device on the
    laptop, the web UI reachable (once display-hub-web runs), and the Pi touch working in the
    launcher meanwhile.
+   - Needs `FPD_SERVICE_PORT=1` set by hand. The default stays 0 (S1).
 5. **Part C:** channel 0 on the hub, channel 2, events. Compare the replies with 0.1.0 for every
    channel-0 command. Check with the hub trace that the bridge does no direct I²C (no transactions
    outside hub sessions).
@@ -227,7 +260,18 @@ as it is.
 
 ## 8. Regression checklist
 
-- [ ] Pi mode, **nothing plugged in**, cold boot: same active and failed units as before, plus the
+- [ ] **Boot gate (review M1).** A cold boot traced from power-on (`display-hub/tests/rig/boot-trace.sh`),
+  with a host polling `fpd-ctl info` in a loop. Required: no hub transaction between "als-dimmer
+  stopped for the re-init" and its restart.
+- [ ] Bridge limits: a host loop of `fpd-ctl info` and channel-2 reads. The kernel I²C trace shows at
+  most one `display.get_info` per 10 s. With `/tmp/target-flash.lock` held, `fpd-ctl` reports busy
+  and the bridge log shows no retry loop.
+- [ ] Channel 2 refuses `fpga.*`, `ioc.*`, `reg.*` and `hub.get_trace`, both in the unit test and on
+  the rig with the hub's `engineering` set to true.
+- [ ] The bridge's events poller: `get_status` at 1 Hz for 60 s with the display off. The journal
+  shows no ZoneMapper transition (review M3; the fix is in als-dimmer main by Fable, commit to
+  follow).
+- [ ] Pi mode with `FPD_SERVICE_PORT=1`, **nothing plugged in**, cold boot: same active and failed units as before, plus the
   service-port units. The Qt launcher owns `himax-touchscreen`. Boot to the launcher is within 1 s
   of before.
 - [ ] Pi mode with `FPD_SERVICE_PORT=0`: identical to 0.1.0 (no UDC, no gadget units running).
@@ -249,7 +293,23 @@ as it is.
 2. Interface renumbering, with the control interface first, and usage-based lookup in `fpd-ctl` (A1, D2).
 3. dnsmasq-base and avahi-publish, both already in the image, rather than NetworkManager "shared"
    mode, which would add a gateway and NAT (A2).
-4. The service port enabled by default in Pi mode, with a knob to turn it off (A1).
+4. The service port enabled by default in Pi mode (A1). **Changed (S1):** off by default until the
+   regression list passes on both rigs.
 5. Events by polling als-dimmer once per second while subscribed, rather than an als-dimmer push API
    now (C1).
 6. The globally administered MAC option for Android, an internal-POC compromise (A4).
+
+## 10. Review record
+
+Fable's review of revision 1 (commit 39a1dd8), 2026-11-27:
+
+| Point | Where it landed |
+|---|---|
+| M1: no host-triggered I²C during the re-init or flashing | A3 ordering, C2 (busy, prerequisites), §8 boot gate |
+| M3: `get_status` zone side effect | C1 (only `get_status` is polled), §8. Fixed in als-dimmer main by Fable |
+| M4: limits and the channel-2 refusal rule | C2, part C table (channel 2), §8 |
+| S1: service port off by default | A1, §7 step 4, §8, §9 |
+| S2: mDNS name collision | A2: no name in the first cut; per-unit name later |
+| S9: channel-0 shapes, `null` parts | C2 |
+
+Fable's answers to §9: 1, 2, 3 agreed; 4 changed (S1); 5 agreed with M3; 6 fine as an opt-in.
