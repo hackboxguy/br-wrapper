@@ -13,6 +13,11 @@ the bridge's control hidraw node (see 70-fpd-hid-bridge.rules).
   fpd-ctl status                    als-dimmer get_status
   fpd-ctl als '{"command":"..."}'   any als-dimmer command, verbatim
   fpd-ctl raw  '{"command":"..."}'  any bridge command, verbatim
+  fpd-ctl hub CMD ['{"param":..}']  a display-hub command (channel 2, the bridge's allowlist),
+                                    e.g. fpd-ctl hub thermal.read
+  fpd-ctl events [NAME...]          subscribe and print events until Ctrl-C (default: all of
+                                    brightness mode privacy panel_power device)
+  fpd-ctl web                       the display settings page's URL on the USB link
 """
 import glob
 import json
@@ -30,7 +35,8 @@ REPORT_LEN = 64
 HDR = 4
 PAYLOAD = REPORT_LEN - HDR
 FIRST, LAST = 0x01, 0x02
-CH_BRIDGE, CH_ALS = 0, 1
+CH_BRIDGE, CH_ALS, CH_HUB, CH_EVENTS = 0, 1, 2, 3
+EVENTS = ["brightness", "mode", "privacy", "panel_power", "device"]
 
 
 def find_node():
@@ -59,15 +65,16 @@ class Bridge:
     def __init__(self, node):
         self.fd = os.open(node, os.O_RDWR)
         self.seq = 0
+        self.hub_id = int(time.time()) % 1000000 * 1000
+        self.events = []
         self._drain()
 
     def _drain(self):
         while select.select([self.fd], [], [], 0)[0]:
             os.read(self.fd, REPORT_LEN)
 
-    def call(self, ch, msg, timeout=3.0):
-        data = msg.encode() if isinstance(msg, str) else msg
-        self.seq = (self.seq + 1) & 0xFF
+    def _send(self, ch, data):
+        self.seq = self.seq % 255 + 1       # 1-255: seq 0 is the bridge's events
         off = 0
         while True:
             chunk = data[off:off + PAYLOAD]
@@ -78,22 +85,49 @@ class Bridge:
             off += len(chunk)
             if off >= len(data):
                 break
-        buf = b""
-        started = False
+
+    def recv(self, timeout):
+        """The next whole message as (ch, seq, object), or None on timeout."""
+        buf, head = b"", None
+        end = time.monotonic() + timeout
         while True:
-            r, _, _ = select.select([self.fd], [], [], timeout)
+            r, _, _ = select.select([self.fd], [], [], max(0, end - time.monotonic()))
             if not r:
-                raise TimeoutError("no reply from fpd-hid-bridge")
+                return None
             rep = os.read(self.fd, REPORT_LEN)
-            if len(rep) < HDR or rep[0] != ch or rep[1] != self.seq:
-                continue              # stale or foreign reply
+            if len(rep) < HDR:
+                continue
             if rep[2] & FIRST:
-                buf, started = b"", True
-            if not started:
+                buf, head = b"", (rep[0], rep[1])
+            elif head != (rep[0], rep[1]):
                 continue
             buf += rep[HDR:HDR + rep[3]]
             if rep[2] & LAST:
-                return json.loads(buf.decode())
+                try:
+                    return head[0], head[1], json.loads(buf.decode())
+                except ValueError:
+                    buf, head = b"", None
+
+    def call(self, ch, msg, timeout=5.0):
+        """A request and its reply (the bridge answers within 3 s; hosts wait 5 s). Events that
+        arrive meanwhile are kept in self.events; stale replies are dropped by ch/seq."""
+        self._send(ch, msg.encode() if isinstance(msg, str) else msg)
+        end = time.monotonic() + timeout
+        while True:
+            m = self.recv(max(0, end - time.monotonic()))
+            if m is None:
+                raise TimeoutError("no reply from fpd-hid-bridge")
+            if m[0] == CH_EVENTS and m[1] == 0:
+                self.events.append(m[2])
+            elif (m[0], m[1]) == (ch, self.seq):
+                return m[2]
+
+    def hub(self, cmd, params=None):
+        self.hub_id += 1
+        req = {"v": 1, "id": self.hub_id, "cmd": cmd}
+        if params:
+            req["params"] = params
+        return self.call(CH_HUB, json.dumps(req))
 
 
 def als(b, command, **params):
@@ -153,6 +187,42 @@ def main(argv):
         r = b.call(CH_ALS, args[0])
     elif cmd == "raw" and args:
         r = b.call(CH_BRIDGE, args[0])
+    elif cmd == "hub" and args:
+        r = b.hub(args[0], json.loads(args[1]) if len(args) > 1 else None)
+        if "ok" not in r and "unknown channel" in str(r.get("message")):
+            print("fpd-ctl: bridge too old (no channel 2)", file=sys.stderr)
+            return 1
+        print(json.dumps(r, indent=2))
+        return 0 if r.get("ok") else 1
+    elif cmd == "web":
+        r = b.call(CH_BRIDGE, '{"command":"get_info"}')
+        url = (r.get("data") or {}).get("web_url")
+        if url:
+            print(url)
+            return 0
+        print("fpd-ctl: no web page on the USB link (display-hub-web not running?)", file=sys.stderr)
+        return 1
+    elif cmd == "events":
+        names = args or EVENTS
+        r = b.call(CH_EVENTS, json.dumps({"subscribe": names}))
+        if r.get("status") != "success":
+            print(json.dumps(r, indent=2))
+            return 1
+        print("subscribed: " + " ".join(r["data"]["subscribed"]), file=sys.stderr)
+        try:
+            while True:
+                for e in b.events:
+                    print(json.dumps(e), flush=True)
+                b.events = []
+                m = b.recv(1.0)
+                if m and m[0] == CH_EVENTS and m[1] == 0:
+                    print(json.dumps(m[2]), flush=True)
+        except KeyboardInterrupt:
+            try:
+                b.call(CH_EVENTS, '{"subscribe":[]}')   # stop the bridge's polling now
+            except TimeoutError:
+                pass
+            return 0
     else:
         print(__doc__)
         return 2

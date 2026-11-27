@@ -4,7 +4,7 @@
 |---|---|
 | Status | Accepted contract (Fable review of 9d4e13c, R1-R3 and S1-S4, S9 applied) |
 | Date | 2026-11-27 |
-| Bridge version described | 0.2.0 (phase 2). Differences from 0.1.0 are marked **[0.2.0]** |
+| Bridge version described | 0.2.0 (phase 2, part C built). Differences from 0.1.0 are marked **[0.2.0]** |
 | Upstream contracts | display-hub `docs/protocol.md` v1 (channel 2), als-dimmer JSON v1.0 (channel 1) |
 | Clients | `host/fpd-ctl` (Linux, later Windows), a future Android/AAOS vendor HAL |
 
@@ -128,6 +128,8 @@ Bridge, USB, display and firmware facts.
     `/dev/i2c-1`.
   - `get_info` reports the hub-mapped values. Field-by-field equality with 0.1.0 is part of the
     phase-2 step-5 check (plan C2, review S9).
+  - On an image without display-hub, the display parts are `null` and `hub` is `"down"`; there is no
+    second I²C path in the bridge (README, "Compatibility").
 - **[0.2.0] New fields:** `profile`, `usb`, `net`, `web_url`, `hub` and `age_s`.
   - `net.lease` is `null` while no lease has been handed out.
   - `web_url` is `null` when display-hub-web is not active.
@@ -136,8 +138,9 @@ Bridge, USB, display and firmware facts.
     - `"down"`: the socket is missing or there was no reply.
     - `"busy"`: the hub answered `busy`, for example the display bus reserved during a flash or the
       boot re-init, or the bridge's own `in_flight` / `backoff`.
-  - `age_s` is the age of the hub data: 0 when it was read for this request, otherwise the age of
-    the cached reply it came from (§7). `null` when there is no hub data at all.
+  - `age_s` is the age of the hub data: the bridge's own cache age plus the hub's `age_ms` (the
+    hub's floor, §7), so 0 only when the hub read the display for this request. `null` when there
+    is no hub data at all.
 - **`get_info` always succeeds (review R3).** A service laptop plugged in to diagnose a dead hub, or
   a host that connects during boot, needs the bridge version, profile, `usb`, `net` and `web_url`
   exactly then.
@@ -239,7 +242,11 @@ Bridge, USB, display and firmware facts.
     one adapter timeout, so the bridge reports the hub's real result rather than a guess.
   - These are the values als-dimmer uses, measured on the rig during a bus wedge.
   - A request from the host therefore gets its reply within 3 s.
-- **Cached replies** have `"age_s"` added to `data`. The age is 0 for a fresh read.
+- **Cached replies** have `"age_s"` added to `data`. The age is 0 for a fresh read. For
+  `display.get_info` it includes the hub's own `age_ms`, which stays in `data` as the hub sent it.
+- **`id`** must be an integer from 0 to 2^53-1, as for the hub. A request without one, or with
+  another value, is answered `bad_request` with `"id":null`; so is a `v` other than 1 (with
+  `"supported":[1]`), and a missing `cmd` (with the host's `id`).
 
 ## 7. Limits, busy, timeouts
 
@@ -307,8 +314,8 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `brightness` | `{"percent":42,"nits":512.3}` (`nits` when calibrated) | als-dimmer `get_status`, polled 1 Hz while subscribed |
   | `mode` | `{"mode":"auto"\|"manual"\|"manual_temporary"}` | same poll |
   | `privacy` | `{"level":0,"film":false}` | same poll |
-  | `panel_power` | `{"on":true}` | hub `display.get_state` (no I²C), polled every 2 s while `panel_power` or `device` is subscribed: its last `panel.get_power` result from any hub client. Also read 1 s after any `panel_power` / `panel.set_power` the bridge handled |
-  | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}` | hub `device.state` and `fpga.reconfigured` events, plus the device presence in the same `display.get_state` poll |
+  | `panel_power` | `{"on":true}` | the bridge's own `panel.get_power` reads (channels 0 and 2, a real read 1 s after any `panel_power` / `panel.set_power` it handled, and one at subscribing, cached ≥ 2 s), plus a `panel_power` entry in hub `display.get_state` if the hub's register map names one. **[0.2.0 as built]** display-hub 0.1.0 does not name the IOC's 0x0100, so other clients' reads do not show |
+  | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}`; `{"device":"hub","state":"present"\|"absent"}` | hub `device.state` and `fpga.reconfigured` events, the device presence in the `display.get_state` poll (every 2 s while `panel_power` or `device` is subscribed; `unknown` is not an event), and the bridge's own connection to the hub |
   | `overflow` | `{"dropped":N}` | the bridge's event queue (32) overflowed; the host should re-read state |
 
   Example: `{"event":"brightness","data":{"percent":42,"nits":512.3}}`.
@@ -321,8 +328,16 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   - `get_status` does no I²C. With als-dimmer `62bbe54` it has no zone side effect when lux < 0
     (review M3).
   - The poll never calls `get_ld_status`.
-- **The first event after subscribing** is a snapshot of every subscribed als-dimmer value, so the
-  host starts with known state.
+- **The first event after subscribing** is a snapshot of every subscribed value (als-dimmer's,
+  the panel power, the devices the hub knows, the hub itself), so the host starts with known state.
+- **Events wait behind a request.** While the bridge handles a request (up to 3 s, §7), events are
+  queued and sent after its reply, each as a whole message.
+- **A host that stops reading** (its tool exited without unsubscribing) loses its subscriptions:
+  when an event cannot be sent within 1 s, the bridge drops them and stops polling. A host
+  subscribes again after every open anyway.
+- **Without the hub**, subscribing to `panel_power` or `device` still succeeds; there are no hub
+  events until it appears (`{"device":"hub","state":"present"}`). The bridge tries to connect
+  at most once per 2 s.
 
 ## 9. Example session (Linux hidraw, `pc-source`)
 

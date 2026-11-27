@@ -2,7 +2,9 @@
 Description=FPD remote display: touch + control bridge to the USB HID gadget
 Documentation=file://@FPD_DOC_DIR@/README.md
 BindsTo=fpd-usb-bridge.service
-After=fpd-usb-bridge.service als-dimmer.service dip-switch-resolution.service
+# display-hub and als-dimmer: ordering only (no Wants): the bridge attaches by itself when one
+# starts later, and runs without them (get_info then reports hub "down").
+After=fpd-usb-bridge.service als-dimmer.service display-hub.service dip-switch-resolution.service
 
 [Service]
 Type=simple

@@ -1,0 +1,744 @@
+"""Host tests of fpd-hid-bridge's control channel (docs/hid-control-protocol.md, part C).
+
+The real bridge binary runs with --no-touch and --hidg-ctrl-fd: its control node is one end of
+an AF_UNIX SOCK_SEQPACKET socketpair (64-byte packets keep their boundaries, like hidg). Fake
+display-hub and als-dimmer sockets stand in for the backends. An LD_PRELOAD shim (openlog.c)
+logs every path the bridge opens and every unix socket it connects to.
+
+    BRIDGE=/path/to/fpd-hid-bridge python3 -m unittest discover -s tests -v
+    tests/run.sh        builds the normal and the ThreadSanitizer binaries and runs both
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from fakes import FakeAls, FakeHub  # noqa: E402
+
+BRIDGE = os.environ.get("BRIDGE")
+SHIM = os.environ.get("OPENLOG_SHIM")   # tests/run.sh builds it; skipped when unset
+REPORT = 64
+ID_MAX = 2 ** 53 - 1
+OLD_INFO_KEYS = {"bridge", "display_type", "touch", "serializer", "display_mcu", "ser_mcu"}   # 0.1.0
+
+
+def setUpModule():
+    if not BRIDGE or not os.access(BRIDGE, os.X_OK):
+        raise unittest.SkipTest("set BRIDGE to the fpd-hid-bridge binary (tests/run.sh does)")
+
+
+class Bridge:
+    """One bridge process and the host end of its control node."""
+
+    def __init__(self, tmp, hub_path, als_path, extra=()):
+        self.tmp = tmp
+        self.host, dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.openlog = os.path.join(tmp, "openlog")
+        self.errlog = os.path.join(tmp, "stderr")
+        env = dict(os.environ)
+        if SHIM:
+            env["LD_PRELOAD"] = SHIM
+            env["OPENLOG"] = self.openlog
+        args = [BRIDGE, "--no-touch", "--profile=service", f"--hidg-ctrl-fd={dev.fileno()}",
+                f"--hub-sock={hub_path}", f"--als-sock={als_path}",
+                f"--gadget-dir={tmp}/gadget", "--usb-if=lo", f"--leases={tmp}/leases",
+                f"--web-port={self.web_port(tmp)}", f"--sysfs-params={tmp}/params", *extra]
+        self.err = open(self.errlog, "wb")
+        self.p = subprocess.Popen(args, pass_fds=[dev.fileno()], stderr=self.err, env=env)
+        dev.close()
+        self.seq = 0
+        self.events = []
+        self.started = time.monotonic()
+
+    @staticmethod
+    def web_port(tmp):
+        with open(os.path.join(tmp, "web_port")) as f:
+            return int(f.read())
+
+    def send(self, ch, obj, seq=None):
+        if seq is None:
+            self.seq = self.seq % 255 + 1
+            seq = self.seq
+        raw = obj if isinstance(obj, bytes) else json.dumps(obj, separators=(",", ":")).encode()
+        chunks = [raw[i:i + 60] for i in range(0, len(raw), 60)] or [b""]
+        for i, c in enumerate(chunks):
+            flags = (1 if i == 0 else 0) | (2 if i == len(chunks) - 1 else 0)
+            self.host.send(bytes([ch, seq, flags, len(c)]) + c + bytes(60 - len(c)))
+        return seq
+
+    def recv_msg(self, timeout):
+        """The next whole message: (ch, seq, text), or None."""
+        self.host.settimeout(timeout)
+        parts, head = [], None
+        try:
+            while True:
+                r = self.host.recv(REPORT)
+                if not r:
+                    return None
+                ch, seq, flags, n = r[0], r[1], r[2], r[3]
+                if flags & 1:
+                    parts, head = [], (ch, seq)
+                elif head != (ch, seq):
+                    raise AssertionError(f"interleaved fragment {ch}/{seq} inside {head}")
+                parts.append(r[4:4 + n])
+                if flags & 2:
+                    return head[0], head[1], b"".join(parts).decode()
+        except socket.timeout:
+            return None
+
+    def call(self, ch, obj, timeout=5.0):
+        """Request, then the reply on its ch/seq; events that arrive meanwhile are kept."""
+        seq = self.send(ch, obj)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            m = self.recv_msg(max(0.01, end - time.monotonic()))
+            if m is None:
+                break
+            if m[0] == 3 and m[1] == 0:
+                self.events.append(json.loads(m[2]))
+                continue
+            if (m[0], m[1]) == (ch, seq):
+                return json.loads(m[2])
+            raise AssertionError(f"unexpected message {m}")
+        raise AssertionError(f"no reply to ch{ch} {obj} within {timeout} s")
+
+    def wait_events(self, seconds, until=None):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if until and until(self.events):
+                return True
+            m = self.recv_msg(max(0.01, min(0.2, end - time.monotonic())))
+            if m and m[0] == 3 and m[1] == 0:
+                self.events.append(json.loads(m[2]))
+        return bool(until and until(self.events))
+
+    def stderr(self):
+        if not self.err.closed:
+            self.err.flush()
+        with open(self.errlog, errors="replace") as f:
+            return f.read()
+
+    def opened(self):
+        try:
+            with open(self.openlog) as f:
+                return [line.split(" ", 2) for line in f.read().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def fds(self):
+        out = []
+        for fd in os.listdir(f"/proc/{self.p.pid}/fd"):
+            try:
+                out.append(os.readlink(f"/proc/{self.p.pid}/fd/{fd}"))
+            except OSError:
+                pass
+        return out
+
+    def stop(self, sig=signal.SIGTERM, timeout=6.0):
+        if self.p.poll() is None:
+            self.p.send_signal(sig)
+        t0 = time.monotonic()
+        try:
+            rc = self.p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            rc = self.p.wait()
+            raise AssertionError("bridge did not exit within %.1f s of SIGTERM" % timeout)
+        finally:
+            self.host.close()
+            self.err.close()
+        return rc, time.monotonic() - t0
+
+
+class Base(unittest.TestCase):
+    hub_up = True
+    als_up = True
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fpd-bridge-test-")
+        self.hub_path = os.path.join(self.tmp, "hub.sock")
+        self.als_path = os.path.join(self.tmp, "als.sock")
+        os.makedirs(f"{self.tmp}/gadget/strings/0x409")
+        with open(f"{self.tmp}/gadget/strings/0x409/serialnumber", "w") as f:
+            f.write("1000000005d9f56d-svc\n")
+        with open(f"{self.tmp}/gadget/strings/0x409/product", "w") as f:
+            f.write("FPD Remote Display (14.6-fhd, service)\n")
+        os.makedirs(f"{self.tmp}/params")
+        for k, v in {"dp_kick_count": 7, "link_lost_count": 8, "link_retrain_count": 9,
+                     "bus_wedge_count": 0}.items():
+            with open(f"{self.tmp}/params/{k}", "w") as f:
+                f.write(f"{v}\n")
+        # a free port for the "web" check; nothing listens on it unless a test does
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.web_port = s.getsockname()[1]
+        s.close()
+        with open(f"{self.tmp}/web_port", "w") as f:
+            f.write(str(self.web_port))
+        self.hub = FakeHub(self.hub_path) if self.hub_up else None
+        self.als = FakeAls(self.als_path) if self.als_up else None
+        self.b = None
+
+    def start(self, extra=()):
+        self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra)
+        time.sleep(0.3)
+        return self.b
+
+    def tearDown(self):
+        if self.b and self.b.p.poll() is None:
+            self.b.stop()
+        for s in (self.hub, self.als):
+            if s:
+                s.close()
+        if self.b:
+            self.assertNotIn("ThreadSanitizer", self.b.stderr(), "TSan report")
+        if self.b and SHIM:
+            bad = [p for _, _, p in [x for x in self.b.opened() if len(x) == 3 and x[0] == "open"]
+                   if p.startswith("/dev/i2c")]
+            self.assertEqual(bad, [], "the bridge opened an I2C device")
+
+
+# --------------------------------------------------------------------------- channel 0
+
+class Channel0(Base):
+    def test_get_info_hub_up_matches_0_1_0_fields(self):
+        b = self.start()
+        with open(f"{self.tmp}/leases", "w") as f:
+            f.write("1795813670 06:a4:bd:c0:f7:b1 10.83.83.2 adav-zbox 01:06:a4\n")
+        r = b.call(0, {"command": "get_info"})
+        self.assertEqual(r["status"], "success")
+        d = r["data"]
+        self.assertTrue(OLD_INFO_KEYS <= set(d), d)
+        # S9: the hub-mapped values, field by field, in 0.1.0's shape
+        self.assertEqual(d["display_mcu"], {"version": "1.12", "build": "2026-11-15 16:01"})
+        self.assertEqual(d["ser_mcu"], {"version": "1.17", "build": "2026-10-28 14:48"})
+        self.assertEqual(d["serializer"], {"config_mode": 1, "unique_id3": 0, "mask_id_rev": 48})
+        self.assertEqual(d["touch"], {"contacts": 0, "max_x": 0, "max_y": 0, "width_mm": 323, "height_mm": 182})
+        self.assertEqual(d["bridge"], "0.2.0")
+        self.assertEqual(d["profile"], "service")
+        self.assertEqual(d["usb"], {"serial": "1000000005d9f56d-svc", "product": "FPD Remote Display (14.6-fhd, service)"})
+        self.assertEqual(d["net"], {"lo": "127.0.0.1", "lease": "10.83.83.2"})
+        self.assertIsNone(d["web_url"], "nothing listens on the web port")
+        self.assertEqual(d["hub"], "up")
+        self.assertEqual(d["age_s"], 0)
+
+    def test_get_info_web_url_when_something_listens(self):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", self.web_port))
+        srv.listen(1)
+        try:
+            d = self.start().call(0, {"command": "get_info"})["data"]
+            self.assertEqual(d["web_url"], f"http://127.0.0.1:{self.web_port}/")
+            self.assertIsNone(d["net"]["lease"], "no lease file")
+        finally:
+            srv.close()
+
+    def test_get_info_floor_and_hub_age(self):
+        """§7: one real display.get_info per 10 s; age_s = the bridge's cache age + the hub's age_ms."""
+        self.hub.info_age_ms = 4000
+        b = self.start()
+        ages = [b.call(0, {"command": "get_info"})["data"]["age_s"] for _ in range(8)]
+        self.assertEqual(self.hub.count("display.get_info"), 1)
+        self.assertGreaterEqual(ages[0], 4.0)
+        self.assertLess(ages[0], 4.2)
+        self.assertGreaterEqual(ages[-1], ages[0])
+        # channel 2 shares the cache
+        r = b.call(2, {"v": 1, "id": 5, "cmd": "display.get_info"})
+        self.assertTrue(r["ok"])
+        self.assertGreaterEqual(r["data"]["age_s"], 4.0)
+        self.assertEqual(self.hub.count("display.get_info"), 1)
+
+    def test_link_status_from_hub_and_sysfs_fallback(self):
+        b = self.start()
+        d = b.call(0, {"command": "link_status"})["data"]
+        self.assertEqual(d, {"dp_kick_count": 1, "link_lost_count": 2, "link_retrain_count": 5,
+                             "bus_wedge_count": 0, "bus_reset_count": -1})
+        self.hub.close()
+        time.sleep(0.3)
+        d = b.call(0, {"command": "link_status"})["data"]
+        self.assertEqual(d, {"dp_kick_count": 7, "link_lost_count": 8, "link_retrain_count": 9,
+                             "bus_wedge_count": 0, "bus_reset_count": -1})
+        self.hub = None
+
+    def test_panel_power_read_set_rate_and_errors(self):
+        b = self.start()
+        r = b.call(0, {"command": "panel_power"})
+        self.assertEqual((r["status"], r["data"]["on"]), ("success", 1))
+        r = b.call(0, {"command": "panel_power", "on": 0})
+        self.assertEqual(r["status"], "success")
+        self.assertIn(r["data"]["on"], (0, 1))   # read straight after the set: may be the old state
+        self.assertEqual(self.hub.requests[-1]["params"], {"on": False})
+        b.call(0, {"command": "panel_power", "on": True})
+        r = b.call(0, {"command": "panel_power", "on": 1})
+        self.assertEqual((r["code"], r["reason"]), ("busy", "rate_limited"), "3 sets within 1 s")
+        self.assertEqual(self.hub.count("panel.set_power"), 2)
+        time.sleep(1.1)
+        self.hub.errors["panel.set_power"] = {"code": "io_error", "errno": 121, "device": "ioc", "message": "Remote I/O error"}
+        r = b.call(0, {"command": "panel_power", "on": 1})
+        self.assertEqual((r["code"], r["message"]), ("io_error", "display MCU write failed"))
+        self.hub.errors["panel.get_power"] = {"code": "io_error", "errno": 121, "device": "ioc", "message": "x"}
+        r = b.call(0, {"command": "panel_power"})
+        self.assertEqual((r["code"], r["message"]), ("io_error", "display MCU read failed"))
+
+    def test_unknown_and_bad_requests(self):
+        b = self.start()
+        r = b.call(0, {"command": "frobnicate"})
+        self.assertEqual((r["status"], r["code"], r["message"]), ("error", "unknown_command", "unknown command frobnicate"))
+        r = b.call(0, {"nothing": 1})
+        self.assertEqual((r["code"], r["message"]), ("bad_request", "no command"))
+        r = b.call(0, b"not json")
+        self.assertEqual(r["code"], "bad_request")
+        r = b.call(7, {"x": 1})
+        self.assertEqual((r["code"], r["message"]), ("unknown_channel", "unknown channel"))
+        r = b.call(0, {"command": "get_info", "pad": "x" * 9000})
+        self.assertEqual(r["code"], "too_long")
+        self.assertEqual(b.call(0, {"command": "link_status"})["status"], "success", "still answering")
+
+
+class Channel0HubDown(Base):
+    hub_up = False
+
+    def test_get_info_always_succeeds_without_the_hub(self):
+        """R3: bridge facts present, the hub's parts null, hub "down"; panel_power hub_down."""
+        b = self.start()
+        r = b.call(0, {"command": "get_info"})
+        self.assertEqual(r["status"], "success")
+        d = r["data"]
+        self.assertEqual((d["display_mcu"], d["ser_mcu"], d["serializer"]), (None, None, None))
+        self.assertEqual((d["hub"], d["age_s"]), ("down", None))
+        self.assertEqual(d["profile"], "service")
+        self.assertEqual(d["usb"]["serial"], "1000000005d9f56d-svc")
+        r = b.call(0, {"command": "panel_power"})
+        self.assertEqual(r["code"], "hub_down")
+
+
+class Channel0HubBusy(Base):
+    def test_busy_hub_with_and_without_a_cache(self):
+        b = self.start()
+        self.hub.flash_lock = True
+        d = b.call(0, {"command": "get_info"})["data"]
+        self.assertEqual((d["hub"], d["display_mcu"], d["age_s"]), ("busy", None, None))
+        self.hub.flash_lock = False
+        time.sleep(5.1)   # the back-off
+        d = b.call(0, {"command": "get_info"})["data"]
+        self.assertEqual((d["hub"], d["display_mcu"]["version"]), ("up", "1.12"))
+        # later, the display bus reserved again: the cached parts with their age, hub "busy"
+        self.hub.flash_lock = True
+        self.hub.info_age_ms = 0
+        n = self.hub.count("display.get_info")
+        time.sleep(10.1)   # past the 10 s floor, so the bridge asks the hub again
+        d = b.call(0, {"command": "get_info"})["data"]
+        self.assertEqual(self.hub.count("display.get_info"), n + 1)
+        self.assertEqual((d["hub"], d["display_mcu"]["version"]), ("busy", "1.12"))
+        self.assertGreaterEqual(d["age_s"], 10.0)
+
+
+# --------------------------------------------------------------------------- channel 2
+
+REFUSED = ["fpga.read", "fpga.write", "ioc.read", "ioc.write", "reg.read", "reg.write",
+           "hub.get_trace", "hub.subscribe", "hub.unsubscribe", "backlight.set", "made.up"]
+
+
+class Channel2(Base):
+    def test_refused_namespaces_never_reach_the_hub(self):
+        b = self.start()
+        for i, cmd in enumerate(REFUSED):
+            r = b.call(2, {"v": 1, "id": 100 + i, "cmd": cmd, "params": {"reg": 4098, "len": 2}})
+            self.assertEqual(r, {"v": 1, "id": 100 + i, "ok": False,
+                                 "error": {"code": "unsupported", "reason": "bridge_refused",
+                                           "message": "not allowed over USB"}}, cmd)
+        self.assertEqual([c for c in self.hub.calls if c in REFUSED], [])
+
+    def test_allowed_passthrough_and_id_mapping(self):
+        b = self.start()
+        for hid in (0, 1, 123456789, ID_MAX):
+            r = b.call(2, {"v": 1, "id": hid, "cmd": "hub.ping"})
+            self.assertEqual(r, {"v": 1, "id": hid, "ok": True, "data": {}})
+            self.assertIsInstance(r["id"], int)
+        # the hub saw the bridge's own ids and deadline_ms 1500, never the host's
+        own = [q["id"] for q in self.hub.requests if q["cmd"] == "hub.ping"]
+        self.assertEqual(len(set(own)), 4)
+        self.assertTrue(all(q.get("deadline_ms") == 1500 for q in self.hub.requests))
+        r = b.call(2, {"v": 1, "cmd": "hub.ping"})
+        self.assertEqual((r["id"], r["error"]["code"]), (None, "bad_request"), "missing id")
+        for bad in (-1, 1.5, ID_MAX + 2, "7"):
+            r = b.call(2, {"v": 1, "id": bad, "cmd": "hub.ping"})
+            self.assertEqual((r["id"], r["error"]["code"]), (None, "bad_request"), bad)
+        r = b.call(2, b"[1,2]")
+        self.assertEqual((r["id"], r["error"]["code"]), (None, "bad_request"))
+        r = b.call(2, {"v": 2, "id": 9, "cmd": "hub.ping"})
+        self.assertEqual((r["id"], r["error"]["code"], r["error"]["supported"]), (9, "bad_request", [1]))
+        r = b.call(2, {"v": 1, "id": 9})
+        self.assertEqual((r["id"], r["error"]["code"]), (9, "bad_request"))
+        r = b.call(2, {"v": 1, "id": 10, "cmd": "link.get_status"})
+        self.assertEqual((r["id"], r["data"]["params"]["link_lost_count"]), (10, 2))
+
+    def test_hub_errors_pass_through_with_the_host_id(self):
+        b = self.start()
+        self.hub.errors["thermal.read"] = {"code": "device_absent", "device": "fpga_legacy", "message": "absent"}
+        r = b.call(2, {"v": 1, "id": 77, "cmd": "thermal.read"})
+        self.assertEqual(r, {"v": 1, "id": 77, "ok": False, "error": self.hub.errors["thermal.read"]})
+
+    def test_floors_under_a_hammer(self):
+        """§7: semantic reads at most once per 2 s per command, display.get_info once per 10 s."""
+        b = self.start()
+        t0 = time.monotonic()
+        n = 0
+        while time.monotonic() - t0 < 3.0:
+            for cmd in ("thermal.read", "ld.get", "display.get_info", "panel.get_power"):
+                r = b.call(2, {"v": 1, "id": n, "cmd": cmd})
+                self.assertTrue(r["ok"], r)
+                self.assertIn("age_s", r["data"])
+                n += 1
+        self.assertGreater(n, 100)
+        for cmd in ("thermal.read", "ld.get", "panel.get_power"):
+            self.assertLessEqual(self.hub.count(cmd), 2, cmd)
+        self.assertEqual(self.hub.count("display.get_info"), 1)
+
+    def test_set_power_rate_limit(self):
+        b = self.start()
+        rs = [b.call(2, {"v": 1, "id": i, "cmd": "panel.set_power", "params": {"on": bool(i % 2)}}) for i in range(4)]
+        self.assertEqual([r["ok"] for r in rs[:2]], [True, True])
+        self.assertEqual([r["error"]["reason"] for r in rs[2:]], ["rate_limited", "rate_limited"])
+        self.assertEqual(self.hub.count("panel.set_power"), 2)
+
+    def test_flash_lock_back_off_and_cached_reads(self):
+        """S9: during the back-off a read with a cache gets it with display_busy; without one, or
+        a write, gets busy/backoff. No hub request with I2C goes out meanwhile."""
+        b = self.start()
+        b.call(2, {"v": 1, "id": 1, "cmd": "thermal.read"})   # cached now
+        time.sleep(2.1)
+        self.hub.flash_lock = True
+        r = b.call(2, {"v": 1, "id": 2, "cmd": "thermal.read"})
+        self.assertEqual((r["ok"], r["data"].get("display_busy")), (True, True), "the cache, with display_busy")
+        n = self.hub.i2c_calls()
+        r = b.call(2, {"v": 1, "id": 3, "cmd": "ld.get"})
+        self.assertEqual(r["error"], {"code": "busy", "reason": "backoff", "message": "display busy"})
+        r = b.call(2, {"v": 1, "id": 4, "cmd": "panel.set_power", "params": {"on": True}})
+        self.assertEqual(r["error"]["reason"], "backoff")
+        r = b.call(0, {"command": "panel_power", "on": 1})
+        self.assertEqual((r["code"], r["reason"]), ("busy", "backoff"))
+        r = b.call(2, {"v": 1, "id": 5, "cmd": "thermal.read"})
+        self.assertTrue(r["data"]["display_busy"])
+        self.assertEqual(self.hub.i2c_calls(), n, "nothing reached the hub during the back-off")
+        self.assertTrue(b.call(2, {"v": 1, "id": 6, "cmd": "hub.ping"})["ok"], "no-I2C commands are not held back")
+        self.hub.flash_lock = False
+        time.sleep(5.1)
+        r = b.call(2, {"v": 1, "id": 7, "cmd": "ld.get"})
+        self.assertTrue(r["ok"])
+
+    def test_hub_hang_timeout_then_in_flight(self):
+        """§6: the reply within 3 s even when the hub never answers; the timed-out bus request
+        counts as in flight, so the next bus request is busy/in_flight (no second one queued)."""
+        b = self.start()
+        self.hub.hang.add("thermal.read")
+        t0 = time.monotonic()
+        r = b.call(2, {"v": 1, "id": 1, "cmd": "thermal.read"})
+        dt = time.monotonic() - t0
+        self.assertEqual(r["error"], {"code": "internal", "reason": "hub_down", "message": "display-hub not reachable"})
+        self.assertGreater(dt, 2.4)
+        self.assertLess(dt, 3.0)
+        r = b.call(2, {"v": 1, "id": 2, "cmd": "ld.get"})
+        self.assertEqual(r["error"]["reason"], "in_flight")
+        self.assertTrue(b.call(2, {"v": 1, "id": 3, "cmd": "hub.ping"})["ok"])
+        self.assertIn("display-hub: no reply within 2500 ms", b.stderr())
+        self.assertIn("display-hub: answering again", b.stderr())
+
+
+# --------------------------------------------------------------------------- channel 1
+
+class Channel1(Base):
+    def test_passthrough_and_write_rate(self):
+        b = self.start()
+        r = b.call(1, {"version": "1.0", "command": "get_status"})
+        self.assertEqual((r["status"], r["data"]["brightness"]), ("success", 3))
+        rs = [b.call(1, {"version": "1.0", "command": "set_brightness", "params": {"brightness": 10 + i}}) for i in range(11)]
+        self.assertTrue(all(r["status"] == "success" for r in rs[:10]))
+        self.assertEqual((rs[10]["code"], rs[10]["reason"]), ("busy", "rate_limited"))
+        self.assertEqual(self.als.count("set_brightness"), 10)
+
+    def test_get_ld_status_cached(self):
+        b = self.start()
+        r1 = b.call(1, {"version": "1.0", "command": "get_ld_status"})
+        self.assertNotIn("age_s", r1["data"])
+        r2 = b.call(1, {"version": "1.0", "command": "get_ld_status"})
+        self.assertIn("age_s", r2["data"])
+        self.assertEqual(self.als.count("get_ld_status"), 1)
+        time.sleep(2.1)
+        b.call(1, {"version": "1.0", "command": "get_ld_status"})
+        self.assertEqual(self.als.count("get_ld_status"), 2)
+
+    def test_als_down_and_no_reply(self):
+        b = self.start()
+        self.als.hang.add("get_config")
+        t0 = time.monotonic()
+        r = b.call(1, {"version": "1.0", "command": "get_config"})
+        self.assertEqual((r["code"], r["message"]), ("als_down", "no reply from als-dimmer"))
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.als.close()
+        self.als = None
+        time.sleep(0.2)
+        r = b.call(1, {"version": "1.0", "command": "get_status"})
+        self.assertEqual((r["code"], r["message"]), ("als_down", "als-dimmer not reachable"))
+
+
+# --------------------------------------------------------------------------- channel 3
+
+def names(events):
+    return [e["event"] for e in events]
+
+
+class Channel3(Base):
+    def test_subscribe_snapshot_and_change_events(self):
+        b = self.start()
+        time.sleep(1.5)
+        self.assertEqual(self.als.count("get_status"), 0, "no polling without a subscription")
+        self.assertEqual(self.hub.count("display.get_state"), 0)
+        r = b.call(3, {"subscribe": ["brightness", "mode", "privacy"]})
+        self.assertEqual(r, {"status": "success", "data": {"subscribed": ["brightness", "mode", "privacy"]}})
+        self.assertTrue(b.wait_events(2, lambda ev: len(ev) >= 3))
+        self.assertEqual(sorted(names(b.events)), ["brightness", "mode", "privacy"], "the snapshot")
+        self.assertIn({"event": "brightness", "data": {"percent": 3, "nits": 45.77}}, b.events)
+        self.assertIn({"event": "privacy", "data": {"level": 0, "film": False}}, b.events)
+        b.events.clear()
+        b.wait_events(1.5)
+        self.assertEqual(b.events, [], "no event without a change")
+        b.call(1, {"version": "1.0", "command": "set_brightness", "params": {"brightness": 40}})
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "brightness" for e in ev)))
+        self.assertEqual([e["data"]["percent"] for e in b.events if e["event"] == "brightness"], [40])
+        self.assertEqual(self.hub.count("display.get_state"), 0, "no hub poll for als events")
+        b.call(3, {"subscribe": []})
+        n = self.als.count("get_status")
+        time.sleep(2.2)
+        self.assertEqual(self.als.count("get_status"), n, "unsubscribed: polling stops")
+
+    def test_bad_subscriptions(self):
+        b = self.start()
+        r = b.call(3, {"subscribe": ["brightness", "weather"]})
+        self.assertEqual((r["code"], r["message"]), ("bad_params", "unknown event weather"))
+        r = b.call(3, {"listen": True})
+        self.assertEqual(r["code"], "bad_request")
+
+    def test_device_and_panel_events_from_the_hub(self):
+        b = self.start()
+        r = b.call(3, {"subscribe": ["panel_power", "device"]})
+        self.assertEqual(r["data"]["subscribed"], ["panel_power", "device"])
+        b.wait_events(2.5, lambda ev: len(ev) >= 4)
+        self.assertIn("hub.subscribe", self.hub.calls, "after the reply, before the snapshot")
+        self.assertIn({"event": "device", "data": {"device": "hub", "state": "present"}}, b.events)
+        self.assertIn({"event": "device", "data": {"device": "ioc", "state": "present"}}, b.events)
+        self.assertIn({"event": "panel_power", "data": {"on": True}}, b.events, "the snapshot read")
+        self.assertNotIn("ser_mgr", json.dumps(b.events), "unknown states are not events")
+        b.events.clear()
+        self.hub.push_events([{"event": "device.state", "data": {"device": "ioc", "state": "absent", "errno": 121}},
+                              {"event": "fpga.reconfigured", "data": {"changed": ["release_id"]}}])
+        b.call(2, {"v": 1, "id": 1, "cmd": "hub.ping"})   # the hub sends them before this reply
+        b.wait_events(0.5, lambda ev: len(ev) >= 2)
+        self.assertEqual(b.events[:2], [{"event": "device", "data": {"device": "ioc", "state": "absent"}},
+                                        {"event": "device", "data": {"device": "fpga", "reconfigured": True}}])
+        # panel_power after a set: a real read 1 s later
+        b.events.clear()
+        b.call(0, {"command": "panel_power", "on": 0})
+        self.assertTrue(b.wait_events(2.5, lambda ev: {"event": "panel_power", "data": {"on": False}} in ev))
+
+    def test_overflow(self):
+        b = self.start()
+        b.call(3, {"subscribe": ["device"]})
+        b.wait_events(1.0)
+        b.events.clear()
+        flips = [{"event": "device.state", "data": {"device": "ioc", "state": "absent" if i % 2 == 0 else "present"}}
+                 for i in range(40)]
+        self.hub.push_events(flips)
+        b.call(2, {"v": 1, "id": 1, "cmd": "hub.ping"})
+        b.wait_events(1.0, lambda ev: any(e["event"] == "overflow" for e in ev))
+        self.assertEqual(names(b.events).count("device"), 32)
+        self.assertEqual(b.events[32], {"event": "overflow", "data": {"dropped": 8}})
+
+    def test_events_wait_for_a_reply_and_never_interleave(self):
+        """S1: an event never splits a reply; during a slow request they queue."""
+        b = self.start()
+        b.call(3, {"subscribe": ["device"]})
+        b.wait_events(1.0)
+        b.events.clear()
+        self.hub.push_events([{"event": "device.state", "data": {"device": "fpga_new", "state": "absent"}}])
+        big = b.call(2, {"v": 1, "id": 2, "cmd": "hub.get_capabilities"})   # recv_msg asserts no interleaving
+        self.assertTrue(big["ok"])
+        b.wait_events(0.5, lambda ev: len(ev) >= 1)
+        self.assertIn({"event": "device", "data": {"device": "fpga_new", "state": "absent"}}, b.events)
+
+
+class Channel3HubAbsent(Base):
+    hub_up = False
+
+    def test_subscribe_without_hub_then_hub_appears(self):
+        b = self.start()
+        r = b.call(3, {"subscribe": ["panel_power", "device"]})
+        self.assertEqual(r["status"], "success")
+        b.wait_events(6.0)
+        self.assertEqual(b.events, [{"event": "device", "data": {"device": "hub", "state": "absent"}}])
+        if SHIM:
+            t = [float(ts) for what, ts, p in b.opened() if what == "connect" and p == self.hub_path]
+            gaps = [y - x for x, y in zip(t, t[1:])]
+            self.assertGreaterEqual(len(t), 3)
+            self.assertGreaterEqual(min(gaps), 1990, f"reconnect attempts {gaps} ms apart")
+        self.hub = FakeHub(self.hub_path)
+        self.assertTrue(b.wait_events(3.0, lambda ev: {"event": "device", "data": {"device": "hub", "state": "present"}} in ev))
+        self.assertTrue(b.wait_events(3.0, lambda ev: {"event": "device", "data": {"device": "ioc", "state": "present"}} in ev))
+        self.assertIn("hub.subscribe", self.hub.calls)
+
+
+class Startup(Base):
+    hub_up = False
+    als_up = False
+
+    def test_both_backends_appear_later(self):
+        """Addition 4: attaches by itself, one log line per transition."""
+        b = self.start()
+        time.sleep(4.5)
+        self.hub = FakeHub(self.hub_path)
+        self.als = FakeAls(self.als_path)
+        time.sleep(2.5)
+        err = b.stderr()
+        for name in ("display-hub", "als-dimmer"):
+            self.assertEqual(err.count(f"{name}: not reachable"), 1, err)
+            self.assertEqual(err.count(f"{name}: connected"), 1, err)
+        self.assertEqual(b.call(0, {"command": "get_info"})["data"]["hub"], "up")
+        self.assertEqual(b.call(1, {"version": "1.0", "command": "get_status"})["status"], "success")
+        self.hub.close()
+        time.sleep(0.5)
+        self.hub = FakeHub(self.hub_path)
+        time.sleep(2.5)
+        err = b.stderr()
+        self.assertEqual(err.count("display-hub: connection lost"), 1, err)
+        self.assertEqual(err.count("display-hub: connected"), 2, err)
+
+
+# --------------------------------------------------------------------------- process
+
+class Process(Base):
+    def test_sigterm_idle(self):
+        b = self.start()
+        b.call(0, {"command": "link_status"})
+        rc, dt = b.stop()
+        self.assertEqual(rc, 0)
+        self.assertLess(dt, 1.5)
+
+    def test_sigterm_with_subscriptions(self):
+        b = self.start()
+        b.call(3, {"subscribe": ["brightness", "mode", "privacy", "panel_power", "device"]})
+        b.wait_events(1.0)
+        rc, dt = b.stop()
+        self.assertEqual(rc, 0)
+        self.assertLess(dt, 1.5)
+
+    def test_sigterm_during_a_blocked_hub_call(self):
+        b = self.start()
+        self.hub.hang.add("thermal.read")
+        b.send(2, {"v": 1, "id": 1, "cmd": "thermal.read"})
+        time.sleep(0.5)
+        rc, dt = b.stop()
+        self.assertEqual(rc, 0)
+        self.assertLess(dt, 3.5, "within the hub wait (2.5 s) plus the 1 s poll")
+
+    def test_gadget_gone_exits_1(self):
+        b = self.start()
+        b.host.shutdown(socket.SHUT_RDWR)
+        self.assertEqual(b.p.wait(3), 1)
+        self.assertIn("the gadget is gone", b.stderr())
+        b.stop()
+
+    def test_old_i2c_option_is_ignored(self):
+        b = self.start(extra=["--i2c=/dev/i2c-1"])
+        self.assertIsNone(b.p.poll(), "still running")
+        self.assertIn("--i2c is ignored since 0.2.0", b.stderr())
+        b.call(0, {"command": "get_info"})
+        b.call(0, {"command": "panel_power"})
+
+    def test_no_i2c_device_opened(self):
+        """Addition 5: no /dev/i2c* among the bridge's fds, and none ever opened (the openlog shim
+        sees every open/openat/fopen; tearDown checks it for every test)."""
+        b = self.start()
+        for c in ({"command": "get_info"}, {"command": "panel_power"}, {"command": "panel_power", "on": 1},
+                  {"command": "link_status"}):
+            b.call(0, c)
+        b.call(2, {"v": 1, "id": 1, "cmd": "thermal.read"})
+        self.assertEqual([f for f in b.fds() if "i2c" in f], [])
+        if not SHIM:
+            self.skipTest("OPENLOG_SHIM not set")
+        opened = [p for what, _, p in b.opened() if what == "open"]
+        self.assertTrue(any(p.endswith("serialnumber") for p in opened), "the shim sees the bridge's opens")
+        self.assertEqual([p for p in opened if "i2c" in p], [])
+
+
+# --------------------------------------------------------------------------- fpd-ctl
+
+def load_fpd_ctl():
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(HERE, "..", "host", "fpd-ctl")
+    loader = importlib.machinery.SourceFileLoader("fpd_ctl", path)
+    spec = importlib.util.spec_from_loader("fpd_ctl", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class FpdCtl(Base):
+    """host/fpd-ctl's framing against the real bridge. Without a hidraw node here, a relay
+    stands in for one: fpd-ctl writes report ID 0 + 64 bytes, the bridge gets the 64."""
+
+    def test_fpd_ctl_against_the_bridge(self):
+        import threading
+        mod = load_fpd_ctl()
+        b = self.start()
+        ctl_end, relay_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stop = []
+
+        def relay():
+            import select
+            while not stop:
+                r, _, _ = select.select([relay_end, b.host], [], [], 0.2)
+                if relay_end in r:
+                    d = relay_end.recv(65)
+                    self.assertEqual((len(d), d[0]), (65, 0), "hidraw write: report ID 0 + 64 bytes")
+                    b.host.send(d[1:])
+                if b.host in r:
+                    relay_end.send(b.host.recv(64))
+        t = threading.Thread(target=relay, daemon=True)
+        t.start()
+        try:
+            c = mod.Bridge.__new__(mod.Bridge)
+            c.fd, c.seq, c.hub_id, c.events = ctl_end.fileno(), 254, 2 ** 53 - 3, []
+            seqs = []
+            for _ in range(3):
+                r = c.call(mod.CH_BRIDGE, '{"command":"get_info"}')
+                seqs.append(c.seq)
+                self.assertEqual(r["data"]["hub"], "up")
+            self.assertEqual(seqs, [255, 1, 2], "seq wraps 255 -> 1, never 0")
+            r = c.hub("thermal.read")
+            self.assertEqual((r["ok"], r["id"]), (True, 2 ** 53 - 2))
+            r = c.hub("ioc.read", {"reg": 4098, "len": 2})
+            self.assertEqual(r["error"]["reason"], "bridge_refused")
+            r = c.call(mod.CH_EVENTS, json.dumps({"subscribe": ["brightness"]}))
+            self.assertEqual(r["data"]["subscribed"], ["brightness"])
+            m = c.recv(2.0)
+            self.assertEqual(m[:2], (3, 0))
+            self.assertEqual(m[2]["event"], "brightness")
+        finally:
+            stop.append(1)
+            t.join(1)
+            ctl_end.close()
+            relay_end.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

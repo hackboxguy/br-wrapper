@@ -4,8 +4,12 @@ cmake_minimum_required(VERSION 3.10)
 project(fpd-hid-bridge VERSION 0.2.0 LANGUAGES C)
 include(GNUInstallDirs)
 
-add_executable(fpd-hid-bridge src/fpd-hid-bridge.c)
+# cJSON (MIT, third_party/cjson/README.md) is built with the bridge's own warning flags and used
+# only by the control thread (control.c); the touch path never calls it.
+add_executable(fpd-hid-bridge src/fpd-hid-bridge.c src/control.c third_party/cjson/cJSON.c)
+target_include_directories(fpd-hid-bridge PRIVATE src third_party/cjson)
 target_compile_options(fpd-hid-bridge PRIVATE -Wall -Wextra)
+target_link_libraries(fpd-hid-bridge PRIVATE m)
 set_target_properties(fpd-hid-bridge PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
 # The control channel runs on its own thread, off the touch path (docs/hid-control-protocol.md §7.1).
 set(THREADS_PREFER_PTHREAD_FLAG ON)

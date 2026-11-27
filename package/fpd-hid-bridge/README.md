@@ -77,21 +77,40 @@ flags (bit 0 first fragment, bit 1 last), `[3]` payload length, `[4..63]`
 payload. A message is the payloads from first to last; the reply carries the
 request's channel and sequence.
 
-- **Channel 0, bridge commands** (JSON, `{"command": ...}`):
-  - `get_info`: bridge version, display type, touch ranges, 983 silicon,
-    display-MCU (`0x66`) and 983-MCU (`0x67`) firmware versions
-  - `link_status`: the hh983 driver's counters (DP kicks, link losses, bus
-    resets)
-  - `panel_power` with optional `"on": 0|1`: display MCU `0x0200`, returns
-    `0x0100`
-- **Channel 1, als-dimmer**: the message is sent unchanged to als-dimmer's
-  unix socket (`/tmp/als-dimmer.sock`) and its one-line reply comes back, so
-  every als-dimmer command works (`get_status`, `set_brightness`,
-  `adjust_brightness`, `set_mode`, local dimming, privacy, ...).
+The contract, with every field and error, is `docs/hid-control-protocol.md`. In short:
 
-The bridge's I²C access is limited to the display MCU (`0x66`) and the 983HH
-MCU (`0x67`); the serializer, deserializer and touch controller stay with
-their kernel drivers.
+- **Channel 0, bridge commands** (JSON, `{"command": ...}`), backed by display-hub:
+  - `get_info`: bridge version, display type, touch ranges, the 983 silicon, display-MCU and
+    983-MCU firmware versions (from hub `display.get_info`), plus profile, USB ids, the USB
+    link's addresses, the web page's URL, the hub's state and the data's age. Always succeeds.
+  - `link_status`: the hh983 driver's counters (hub `link.get_status`, sysfs without the hub)
+  - `panel_power` with optional `"on": 0|1`: hub `panel.get_power` / `panel.set_power`
+- **Channel 1, als-dimmer**: the message goes unchanged to als-dimmer's unix socket
+  (`/tmp/als-dimmer.sock`) and its one-line reply comes back, so every als-dimmer command works.
+  Writes are limited to 10 per second, `get_ld_status` to one real call per 2 s.
+- **Channel 2, display-hub**: hub protocol v1 requests under the bridge's allowlist (no `fpga.*`,
+  `ioc.*`, `reg.*`, `hub.get_trace`, `hub.subscribe`), with the bridge's own ids towards the hub.
+- **Channel 3, events**: `{"subscribe":[...]}` for `brightness`, `mode`, `privacy`,
+  `panel_power`, `device`; events arrive with `seq` 0.
+
+**No I²C in the bridge (0.2.0).** The bridge opens no `/dev/i2c-*`: every display access is a
+display-hub request, under the limits of the protocol's §7 (one bus request in flight, the 10 s
+and 2 s floors, the rate limits, the 5 s back-off while the display bus is reserved). The old
+`--i2c=PATH` option is accepted and ignored with a warning, for one release.
+
+### Compatibility: an image without display-hub
+
+0.1.0 read the firmware versions and panel power itself over I²C. 0.2.0 has no second I²C path,
+so on an image without display-hub (or while it is stopped):
+- `get_info` still succeeds, with `display_mcu`, `ser_mcu` and `serializer` `null` and `hub`
+  `"down"` (or the last cached values with their `age_s`);
+- `link_status` reads sysfs directly and is unaffected;
+- `panel_power` answers `{"status":"error","code":"hub_down"}`;
+- channel 2 answers `{"code":"internal","reason":"hub_down"}`; channel 1 and the als-dimmer
+  events do not need the hub.
+
+Images built from the misc-tools hooks include display-hub. The bridge connects by itself when
+display-hub starts later (one attempt per 2 s, one log line per change).
 
 ## Threads (0.2.0)
 
@@ -99,7 +118,9 @@ Touch must never wait for a control request: the als-dimmer tunnel alone can tak
 hub call 2.5 s (`docs/hid-control-protocol.md` §7.1). So the bridge has two threads.
 - **The main thread** runs the touch loop: evdev in, touch hidg out, `poll` with a 1 s timeout. It
   is the same loop as 0.1.0.
-- **The control thread** owns the control hidg node and the backend sockets.
+- **The control thread** (`src/control.c`) owns the control hidg node, the display-hub and
+  als-dimmer sockets, the caches and limits, and the event polls. Only it uses cJSON
+  (`third_party/cjson`, MIT).
 
 Rules, checked in review:
 1. **The control thread never touches the touch fds or the evdev device.** It reads only the touch
@@ -107,7 +128,10 @@ Rules, checked in review:
 2. **No shared lock at all,** so the main thread can never block on something the control thread
    holds.
 3. **Every blocking call in the control thread has a timeout:** `poll` 1 s, a reply fragment 1 s,
-   als-dimmer 2 s.
+   als-dimmer 2 s, display-hub 2.5 s. The thread handles one host request at a time; events that
+   come up meanwhile wait in its queue (32) and go out after the reply, each as a whole message.
+   An event the host does not read within 1 s drops the subscriptions (the host's tool exited
+   without unsubscribing); the host subscribes again after it reopens.
 4. **SIGTERM** sets a flag that both threads check at least once a second. The main thread then
    joins the control thread, which finishes the request in flight (at most 3 s) and exits.
 5. **A hidg read or write that fails with ENODEV, ESHUTDOWN or EPIPE** (the gadget was removed
@@ -130,6 +154,15 @@ options build the touch descriptor and run the daemon. `--swap-xy`,
 The gadget must be rebuilt after a change: run `fpd-bridge-mode.sh set` with the current mode
 again.
 
+## Tests
+
+`tests/run.sh` builds the bridge twice (normal, and with ThreadSanitizer) and runs
+`tests/test_control.py` against both binaries, on any Linux host: the bridge runs with
+`--no-touch --hidg-ctrl-fd=N` on one end of a `SOCK_SEQPACKET` socketpair (64-byte packets, like
+hidg) against fake display-hub and als-dimmer sockets. An `LD_PRELOAD` shim (`tests/openlog.c`)
+records every path the bridge opens and every unix socket it connects to; every test fails if a
+`/dev/i2c*` path appears, or if ThreadSanitizer reports anything.
+
 ## PC side
 
 `share/fpd-hid-bridge/fpd-ctl` (Python 3, no dependencies) and `70-fpd-hid-bridge.rules`
@@ -143,8 +176,11 @@ again.
 sudo cp 70-fpd-hid-bridge.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 fpd-ctl info
 fpd-ctl brightness 40        # also: brightness, brightness +10, mode auto|manual, status
-fpd-ctl power off            # panel power through the display MCU
+fpd-ctl power off            # panel power (display MCU, through display-hub)
 fpd-ctl als '{"version":"1.0","command":"get_config"}'
+fpd-ctl hub thermal.read     # display-hub commands the bridge allows (channel 2)
+fpd-ctl events               # brightness / mode / privacy / panel_power / device, until Ctrl-C
+fpd-ctl web                  # the settings page on the USB link, e.g. http://10.83.83.1/
 ```
 
 The PC needs the panel's timing. With a 983 whose EDID matches the panel it
