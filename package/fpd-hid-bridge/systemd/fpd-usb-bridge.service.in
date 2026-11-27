@@ -13,8 +13,8 @@ Before=fpd-hid-bridge.service
 Type=oneshot
 RemainAfterExit=yes
 # In "external" video-source mode (pc-source profile: touch + control + network), and in "pi"
-# mode only when FPD_SERVICE_PORT=1 (service profile: control + network, no touch). With the
-# default FPD_SERVICE_PORT=0 this unit does nothing in "pi" mode and the USB-C port is left alone.
+# mode with the default FPD_SERVICE_PORT=1 (service profile: control + network, no touch). With
+# FPD_SERVICE_PORT=0 this unit does nothing in "pi" mode and the USB-C port is left alone.
 ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh usb-wanted
 ExecStart=@FPD_BIN_DIR@/fpd-usb-gadget.sh up
 ExecStop=@FPD_BIN_DIR@/fpd-usb-gadget.sh down

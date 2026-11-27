@@ -29,7 +29,7 @@ There are two profiles, chosen by the video-source mode (below):
 
 | Mode | Video | qt-demo-launcher | USB-C gadget |
 | --- | --- | --- | --- |
-| `pi` (default) | the Pi's HDMI | runs, owns touch | off; with `FPD_SERVICE_PORT=1`, the `service` profile |
+| `pi` (default) | the Pi's HDMI | runs, owns touch | the `service` profile (control + network, no touch); off with `FPD_SERVICE_PORT=0` |
 | `external` | a PC's DP output | does not start | the `pc-source` profile |
 
 ```sh
@@ -42,8 +42,9 @@ fpd-bridge-mode.sh usb-wanted       # exit 0 when the gadget should be up
 ```
 
 - **Where the mode lives:** `/var/lib/micropanel/video-source` (data partition: it survives reboots
-  and A/B updates). With no file the mode is `pi`, and with the default `FPD_SERVICE_PORT=0` a
-  device behaves exactly as before this package.
+  and A/B updates). With no file the mode is `pi`. With `FPD_SERVICE_PORT=0` Pi mode behaves
+  exactly as before this package (no gadget); the default `1` adds the `service` profile, so a
+  laptop on the USB-C port reaches the web UI at http://10.83.83.1/.
 - **One switch at a time:** `set` takes `/run/fpd-bridge-mode.lock` (flock, waits up to 60 s), so the
   web page and the Stream Deck key cannot interleave. It stops the USB units, writes the mode,
   stops or starts the launcher, and starts the USB units if `usb-wanted`.
@@ -123,7 +124,8 @@ per-display defaults from `fpd-bridge-opts.sh` (active area in mm). The same
 options build the touch descriptor and run the daemon. `--swap-xy`,
 `--invert-x`, `--invert-y` rotate the touch.
 - `FPD_GADGET_NCM=0` drops the network link (default 1).
-- `FPD_SERVICE_PORT=1` offers the `service` profile in Pi mode (default 0).
+- `FPD_SERVICE_PORT=0` turns the `service` profile in Pi mode off (default 1, the owner's decision
+  of 2026-11-27).
 
 The gadget must be rebuilt after a change: run `fpd-bridge-mode.sh set` with the current mode
 again.

@@ -75,8 +75,8 @@
     instance.
 - **Knobs** (`/etc/default/fpd-hid-bridge`, `/var/lib/micropanel/fpd-hid-bridge.conf`):
   - `FPD_GADGET_NCM=1` is now the default. `0` drops NCM in both profiles.
-  - `FPD_SERVICE_PORT=0` (**default, review S1**) = no gadget at all in Pi mode, the 0.1.0
-    behaviour. `1` = the `service` profile in Pi mode.
+  - `FPD_SERVICE_PORT=1` (**default since 2026-11-27**, flipped by the owner, see §10 S1) = the
+    `service` profile in Pi mode. `0` = no gadget at all in Pi mode, the 0.1.0 behaviour.
     - With it on, every Pi-source boot loads dwc2 (peripheral) and libcomposite and runs four more
       units. That is a change to the setup that must not regress.
     - The default flips to `1` only after the §8 Pi-mode regression list has passed on both rigs,
@@ -261,7 +261,7 @@ as it is.
 4. **Use case B** on the 12.3" rig with a laptop: `service` profile, a lease, no touch device on the
    laptop, the web UI reachable (once display-hub-web runs), and the Pi touch working in the
    launcher meanwhile.
-   - Needs `FPD_SERVICE_PORT=1` set by hand. The default stays 0 (S1).
+   - `FPD_SERVICE_PORT=1` is the default since 2026-11-27 (S1, §10).
 5. **Part C:** channel 0 on the hub, channel 2, events. Compare the replies with 0.1.0 for every
    channel-0 command. Check with the hub trace that the bridge does no direct I²C (no transactions
    outside hub sessions).
@@ -326,7 +326,7 @@ Fable's review of revision 1 (commit 39a1dd8), 2026-11-27:
 | M1: no host-triggered I²C during the re-init or flashing | A3 ordering, C2 (busy, prerequisites), §8 boot gate |
 | M3: `get_status` zone side effect | C1 (only `get_status` is polled), §8. Fixed in als-dimmer main by Fable |
 | M4: limits and the channel-2 refusal rule | C2, part C table (channel 2), §8 |
-| S1: service port off by default | A1, §7 step 4, §8, §9 |
+| S1: service port off by default | A1, §7 step 4, §8, §9. **Flipped to on by default by the owner, 2026-11-27**, after the 14.6" Pi-mode boots passed (launcher at 31.94 s with the service gadget up; baseline 31.94 s). Not yet booted on the 12.3" rig |
 | S2: mDNS name collision | A2: no name in the first cut; per-unit name later |
 | S9: channel-0 shapes, `null` parts | C2 |
 

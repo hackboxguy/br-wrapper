@@ -9,7 +9,8 @@
 | Clients | `host/fpd-ctl` (Linux, later Windows), a future Android/AAOS vendor HAL |
 
 This is the contract between the Pi4's `fpd-hid-bridge` and a USB host. The host side is the PC that
-feeds the 983 (`pc-source` profile) or a service laptop (`service` profile). The bridge implements
+feeds the 983 (`pc-source` profile, external mode) or a service laptop (`service` profile, Pi mode;
+on by default since 2026-11-27, `FPD_SERVICE_PORT=0` turns it off). The bridge implements
 this contract. Host tools are written against it, not against the bridge's code. Words in **must**
 are requirements that the bridge's unit tests or the phase-2 rig checklist check.
 

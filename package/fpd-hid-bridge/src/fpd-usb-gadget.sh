@@ -14,8 +14,9 @@
 # Settings (all optional), read from /etc/default/fpd-hid-bridge and then from
 # /var/lib/micropanel/fpd-hid-bridge.conf (persistent, wins):
 #   FPD_GADGET_NCM=0     no CDC-NCM network function (default 1)
-#   FPD_SERVICE_PORT=1   in Pi mode, offer the service profile (control + network, no
-#                        touch) to a service laptop; default 0 = no gadget in Pi mode
+#   FPD_SERVICE_PORT=0   no gadget in Pi mode. Default 1: in Pi mode, offer the service
+#                        profile (control + network, no touch) to a service laptop
+#                        (read by fpd-bridge-mode.sh)
 #
 # Profiles (docs/usb-phase2-plan.md A1). Interface order, the same in both:
 #   0 = HID control, 1-2 = CDC-NCM (comm + data), 3 = HID touch (pc-source only)

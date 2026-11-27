@@ -24,9 +24,10 @@ STATE=${FPD_VIDEO_SOURCE_FILE:-/var/lib/micropanel/video-source}
 LOCK=${FPD_MODE_LOCK:-/run/fpd-bridge-mode.lock}
 USB_UNITS="fpd-usb-bridge.service fpd-hid-bridge.service"
 
-# FPD_SERVICE_PORT: 1 = offer the service profile (control + network, no touch) in Pi mode.
+# FPD_SERVICE_PORT: 1 (default, the owner's decision of 2026-11-27) = offer the service profile
+# (control + network, no touch) in Pi mode; 0 = no gadget in Pi mode.
 service_port() {
-	v=0
+	v=1
 	for f in /etc/default/fpd-hid-bridge /var/lib/micropanel/fpd-hid-bridge.conf; do
 		[ -r "$f" ] || continue
 		x=$(sed -n 's/^[[:space:]]*FPD_SERVICE_PORT=["'"'"']*\([01]\).*/\1/p' "$f" | tail -n 1)
