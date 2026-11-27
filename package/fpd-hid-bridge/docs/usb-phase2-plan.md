@@ -166,6 +166,13 @@
 | 2 | — | **display-hub passthrough:** a hub protocol v1 request line in, the reply line out. The hub's own rules apply: no engineering access unless the hub enables it, and the bridge adds an allowlist of `hub.ping`, `hub.get_info`, `hub.get_capabilities`, `display.*`, `link.*`, `panel.*`, the `*.get` / `*.read` semantic reads, and later the semantic writes when the hub owns them. **Rule (review M4): the bridge refuses `fpga.*`, `ioc.*` (the device tier), `reg.*`, `hub.get_trace` and `hub.subscribe` on channel 2, whatever the hub's config says, with a unit test.** Subscriptions are channel 3's job |
 | 3 | — | **events (host → bridge: subscribe; bridge → host: unsolicited reports)** |
 
+**C0. Touch never waits for control (review R1).**
+- `fpd-hid-bridge.c` is one thread with one poll loop. Its als-dimmer passthrough already blocks it
+  for up to 2 s, and a hub call can wait 2.5 s.
+- In 0.2.0 all control work runs off the touch path: channels 0-3, both backend sockets and the
+  polls. It runs on its own thread or as non-blocking state machines.
+- Touch reports are never delayed by a control request (`hid-control-protocol.md` §7.1).
+
 **C1. Events (channel 3):**
 
 - The host sends `{"subscribe":["brightness","mode","panel_power","privacy","device"]}`.
@@ -191,6 +198,10 @@ needs no login, so the bridge must protect the bus itself:
 | channel 2 semantic reads (`als.read`, `thermal.read`, `ld.get`, `privacy_*.get`, `panel.get_power`) | at least 2 s per command between real reads; cached as above |
 | writes (`panel_power` on channel 0, `panel.set_power` on channel 2) | at most 2 per second |
 | hub `busy` (`flash_lock`) | passed to the host unchanged, plus a 5 s back-off in the bridge for all bus-causing requests. **No retry in the bridge** |
+
+**Prerequisite P5 (review R2):** display-hub answers `display.get_info` from its own cache when
+the last successful read is younger than `info_min_interval_ms` (10 s). The total stays at one real
+read per 10 s across every client. The bridge's floor stays as the second layer.
 
 **Prerequisite (review M1a, M1b):** the hub answers `busy` (`flash_lock`) for every semantic command
 that does I²C while `/tmp/target-flash.lock` is held, and `dip-switch-resolution.sh` holds that lock
@@ -268,6 +279,11 @@ as it is.
   it causes at most one `display.get_info` per 10 s, one read per semantic command per 2 s, one
   `get_ld_status` per 2 s, and the rate-limited writes (`hid-control-protocol.md` §7). With `/tmp/target-flash.lock` held, `fpd-ctl` reports busy
   and the bridge log shows no retry loop.
+- [ ] **Touch under control load (review R1).** With display-hub stopped, a host runs
+  `fpd-ctl hub display.get_info` in a loop, so every call runs into the timeout. Meanwhile touch
+  frame counters Pi = host, with no gap (as in 0.1.0's frames 2354 = 2354 check).
+- [ ] Channel 0 `get_info` with display-hub stopped, and with the flash lock held: success, with
+  `hub` `"down"` / `"busy"` and null display parts, or the cached ones with their age (review R3).
 - [ ] Channel 2 refuses `fpga.*`, `ioc.*`, `reg.*` and `hub.get_trace`, both in the unit test and on
   the rig with the hub's `engineering` set to true.
 - [ ] The bridge's events poller: `get_status` at 1 Hz for 60 s with the display off. The journal

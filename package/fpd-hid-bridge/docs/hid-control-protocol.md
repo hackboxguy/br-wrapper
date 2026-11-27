@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft for review (phase-2 plan step 1, `usb-phase2-plan.md` §7) |
+| Status | Accepted contract (Fable review of 9d4e13c, R1-R3 and S1-S4, S9 applied) |
 | Date | 2026-11-27 |
 | Bridge version described | 0.2.0 (phase 2). Differences from 0.1.0 are marked **[0.2.0]** |
 | Upstream contracts | display-hub `docs/protocol.md` v1 (channel 2), als-dimmer JSON v1.0 (channel 1) |
@@ -60,11 +60,16 @@ Every report is 64 bytes, in both directions:
   - A message over 8192 bytes is dropped, and the bridge answers
     `{"status":"error","code":"too_long","message":"message too long"}` on that `ch`/`seq`.
   - `len` greater than 60 is treated as 60.
-- **One message at a time per direction.** The bridge reads one request, handles it and writes the
-  whole reply before it reads the next request. The host must therefore send one request and wait
-  for its reply, or its timeout (§7), before sending the next.
-  - [0.2.0] Unsolicited event messages (channel 3, `seq` = 0) can arrive between a request and its
-    reply. The host tells them apart by `ch`.
+- **One request at a time.** The bridge handles one control request at a time. The host must send
+  one request and wait for its reply, or its timeout (§7), before sending the next. **A host never
+  interleaves the reports of two requests.**
+- **Messages are contiguous.** The reports of one message are sent back to back. The bridge never
+  interleaves the reports of an event with the reports of a reply, or of another event.
+  - [0.2.0] An unsolicited event (channel 3, `seq` = 0) can arrive between a request and its reply,
+    but always as a whole message. The host tells them apart by `ch`.
+- **Touch reports are never delayed by a control request [0.2.0].** In `pc-source` the touch
+  interface is served independently of the control channel (§7.1), so a slow or timed-out control
+  request causes no gap in touch reports.
 - **`seq`:** the host increments it per request. 0 is reserved for events, so hosts use 1-255 and
   wrap from 255 to 1.
   - A reply carries the request's `ch` and `seq`. The host drops any reply whose `ch`/`seq` it is not
@@ -107,6 +112,7 @@ Bridge, USB, display and firmware facts.
   "usb":{"serial":"10000000abcd1234-pc","product":"FPD Remote Display (14.6-fhd, pc-source)"},
   "net":{"usb0":"10.83.83.1","lease":"10.83.83.2"},
   "web_url":"http://10.83.83.1/",
+  "hub":"up",
   "age_s":0.0}}
 ```
 
@@ -121,14 +127,23 @@ Bridge, USB, display and firmware facts.
     `/dev/i2c-1`.
   - `get_info` reports the hub-mapped values. Field-by-field equality with 0.1.0 is part of the
     phase-2 step-5 check (plan C2, review S9).
-- **[0.2.0] New fields:** `profile`, `usb`, `net`, `web_url` and `age_s`.
+- **[0.2.0] New fields:** `profile`, `usb`, `net`, `web_url`, `hub` and `age_s`.
   - `net.lease` is `null` while no lease has been handed out.
   - `web_url` is `null` when display-hub-web is not active.
-  - `age_s` is the age of the hub data (§7): 0 when it was read for this request.
-- **Errors:**
-  - `busy` with `reason` (`flash_lock`, `in_flight`, `backoff`), see §7.
-  - `hub_down`: the hub socket is missing or did not answer. In that case `display_mcu`, `ser_mcu`
-    and `serializer` would be missing, so the bridge fails the command rather than inventing values.
+  - `hub` says where the display parts came from:
+    - `"up"`: the hub answered.
+    - `"down"`: the socket is missing or there was no reply.
+    - `"busy"`: the hub answered `busy`, for example the display bus reserved during a flash or the
+      boot re-init, or the bridge's own `in_flight` / `backoff`.
+  - `age_s` is the age of the hub data: 0 when it was read for this request, otherwise the age of
+    the cached reply it came from (§7). `null` when there is no hub data at all.
+- **`get_info` always succeeds (review R3).** A service laptop plugged in to diagnose a dead hub, or
+  a host that connects during boot, needs the bridge version, profile, `usb`, `net` and `web_url`
+  exactly then.
+  - When the hub gave nothing, `display_mcu`, `ser_mcu` and `serializer` are `null`, as 0.1.0 did on
+    an I²C failure, and `hub` says why.
+  - When a cached hub reply exists (§7), it is used, with its age, even when `hub` is `"down"` or
+    `"busy"`.
 
 ### 4.2 `link_status`
 
@@ -172,6 +187,13 @@ Bridge, USB, display and firmware facts.
   - [0.2.0] plus `"code":"als_down"`
 - **No bridge-side allowlist.** als-dimmer's API is the brightness policy API, the same one the
   Stream Deck and disp-settings use.
+  - **Its command set today:** `get_status`, `set_mode`, `set_brightness`, `adjust_brightness`,
+    `get_config`, `get_absolute_brightness`, `set_absolute_brightness`, `get_calibration_info`,
+    `get_ld_status`, `set_ld_dynamic`, `get_privacy_status`, `set_privacy_level`,
+    `get_privacy_mode`, `set_privacy_mode`.
+  - None is dangerous.
+  - A command not in this list is still passed through. Any command that later adds I²C per call
+    must be added to §7's limits.
 - **Rate limit [0.2.0]:** writes (`set_*`, `adjust_*`) at most 10 per second. Beyond that:
   `{"status":"error","code":"busy","reason":"rate_limited"}`.
   - als-dimmer itself serialises them onto the bus with its 500 ms loop. The limit only bounds how
@@ -207,9 +229,15 @@ Bridge, USB, display and firmware facts.
   - `busy` with `reason` `in_flight` / `backoff` / `rate_limited` (§7), and the hub's own
     `flash_lock` passed through
   - `{"code":"internal","reason":"hub_down"}` when the hub socket is missing or no reply came within
-    2.5 s
+    the wait below
   - `bad_request` for an unparsable object or a missing `cmd`
 - **`id`:** the host's `id` is echoed. The bridge uses its own ids towards the hub and maps them back.
+- **Hub call timing (review S2):** every hub request the bridge makes carries `deadline_ms` 1500,
+  and the bridge waits up to **2500 ms** for the reply.
+  - Per the hub's `protocol.md` §4, a request the hub started before its deadline completes within
+    one adapter timeout, so the bridge reports the hub's real result rather than a guess.
+  - These are the values als-dimmer uses, measured on the rig during a bus wedge.
+  - A request from the host therefore gets its reply within 3 s.
 - **Cached replies** have `"age_s"` added to `data`. The age is 0 for a fresh read.
 
 ## 7. Limits, busy, timeouts
@@ -231,15 +259,34 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
 | Channel 2 semantic reads; channel 1 `get_ld_status` | at least **2 s** per command between real reads | none: cached, with `age_s` |
 | `panel.set_power` / channel 0 `panel_power` with `on` | ≤ 2 per second | `busy` / `rate_limited` |
 | Channel 1 writes | ≤ 10 per second | `busy` / `rate_limited` |
-| Hub answered `busy` / `flash_lock` (display bus reserved: firmware flash, or the RH850 re-init at boot) | passed through; then **5 s back-off** for every bus-causing request | `busy` / `backoff` during the back-off |
+| Hub answered `busy` / `flash_lock` (display bus reserved: firmware flash, or the RH850 re-init at boot) | **5 s back-off** for every bus-causing request. A **read** with a cached reply gets the cache with `age_s` and `"display_busy":true` in `data` (review S9). A read without a cache, or a write, gets the error | `busy` / `flash_lock`, then `busy` / `backoff` during the back-off |
+| display-hub's own floor (prerequisite P5, review R2) | the hub itself answers `display.get_info` from its cache when its last read is younger than `info_min_interval_ms` (10 s) | none: the hub reply carries `age_ms` |
 
+- **Two layers.** The bridge's cache and limits are per bridge. The hub-side floor (P5) keeps the
+  total at one real `display.get_info` per 10 s across every client (gateway, bridge,
+  `display-hub-ctl`, a later HAL).
 - **No retries in the bridge.** A host must not retry `busy` in a loop. It shows the display as
   busy and tries again after at least 5 s (`flash_lock`, `backoff`) or 1 s (`in_flight`,
   `rate_limited`).
-- **Timeouts:** the bridge answers every request within 3 s. Hosts wait 5 s before giving up, then
+- **Timeouts:** the bridge answers every request within 3 s (hub calls: `deadline_ms` 1500, wait 2500, §6). Hosts wait 5 s before giving up, then
   drop the late reply by `seq` (§2).
 - **Boot:** the bridge's unit is ordered after `dip-switch-resolution.service`, so it does not run
   during the RH850 cold re-init. The hub's lock check covers any gap.
+
+### 7.1 Touch is independent of the control channel (review R1)
+
+- 0.1.0 runs one poll loop for touch and control. Its als-dimmer passthrough could block it for up
+  to 2 s, and in 0.2.0 a hub call can wait 2.5 s (slow bus, queued behind als-dimmer, hub
+  restarting).
+- **In 0.2.0, all control work runs off the touch path:** channels 0-3, both backend sockets and the
+  1 Hz and 2 s polls.
+  - It runs either on its own thread or as non-blocking state machines in the poll loop. The
+    implementation chooses, and documents the choice in the README.
+- **Requirement:** touch reports are forwarded with no added delay while any control request is
+  outstanding, including one that runs into its timeout.
+- **Check:** compare the touch frame counters (Pi = host, no gap) while a host runs
+  `fpd-ctl hub display.get_info` in a loop with display-hub stopped, so that every call runs into
+  the timeout.
 
 ## 8. Channel 3: events [0.2.0]
 
@@ -259,13 +306,17 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `brightness` | `{"percent":42,"nits":512.3}` (`nits` when calibrated) | als-dimmer `get_status`, polled 1 Hz while subscribed |
   | `mode` | `{"mode":"auto"\|"manual"\|"manual_temporary"}` | same poll |
   | `privacy` | `{"level":0,"film":false}` | same poll |
-  | `panel_power` | `{"on":true}` | after any `panel_power` / `panel.set_power` the bridge handled, read 1 s later through the hub |
-  | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}` | hub `device.state`, `fpga.reconfigured` events |
+  | `panel_power` | `{"on":true}` | hub `display.get_state` (no I²C), polled every 2 s while `panel_power` or `device` is subscribed: its last `panel.get_power` result from any hub client. Also read 1 s after any `panel_power` / `panel.set_power` the bridge handled |
+  | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}` | hub `device.state` and `fpga.reconfigured` events, plus the device presence in the same `display.get_state` poll |
   | `overflow` | `{"dropped":N}` | the bridge's event queue (32) overflowed; the host should re-read state |
 
   Example: `{"event":"brightness","data":{"percent":42,"nits":512.3}}`.
+- **Panel power changed outside the hub is not seen until a hub client reads it.** Today the Stream
+  Deck's Display Power key uses disptool directly. Its change appears only when some hub client
+  next reads the power state (the bridge after its own set, or the web page's `panel.get_power`).
 - **Polling:** the bridge polls als-dimmer `get_status` only, at 1 Hz, and only while at least one
-  of `brightness`, `mode` or `privacy` is subscribed.
+  of `brightness`, `mode` or `privacy` is subscribed. It polls hub `display.get_state` (no I²C)
+  every 2 s while `panel_power` or `device` is subscribed.
   - `get_status` does no I²C. With als-dimmer `62bbe54` it has no zone side effect when lux < 0
     (review M3).
   - The poll never calls `get_ld_status`.
