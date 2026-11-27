@@ -50,8 +50,11 @@ profile_default() {
 	if "$HERE/fpd-bridge-mode.sh" is-external 2>/dev/null; then echo pc-source; else echo service; fi
 }
 
+# The marker pi-config-txt.sh writes, read as fpd-bridge-opts.sh reads it.
 display_type_name() {
-	t=$(sed -n 's/.*micropanel-display-type[=: ]*\([A-Za-z0-9._-]*\).*/\1/p' /boot/firmware/config.txt 2>/dev/null | head -n 1)
+	t=$(sed -n 's/^# *micropanel-display-type: *//p' \
+		/boot/firmware/micropanel-display.txt /boot/firmware/config.txt 2>/dev/null |
+		head -n 1 | tr -cd 'A-Za-z0-9._-')
 	echo "${t:-unknown}"
 }
 
