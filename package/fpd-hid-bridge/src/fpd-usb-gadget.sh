@@ -1,15 +1,17 @@
 #!/bin/sh
 # fpd-usb-gadget.sh: create / remove the Pi4 USB-C gadget for the remote-display
-# (PC-source) setup: HID touch screen + HID control channel, optionally a
-# CDC-NCM network link for development.
+# (PC-source) setup: HID touch screen + HID control channel + a CDC-NCM network
+# link (the Pi is 10.83.83.1/30 on usb0; fpd-usb-dhcp.service hands the host
+# 10.83.83.2, with no gateway and no DNS).
 #
-#   fpd-usb-gadget.sh up      build the gadget in configfs and bind it
-#   fpd-usb-gadget.sh down    unbind and remove it
+#   fpd-usb-gadget.sh up            build the gadget in configfs and bind it
+#   fpd-usb-gadget.sh down          unbind and remove it
 #   fpd-usb-gadget.sh status
+#   fpd-usb-gadget.sh ncm-enabled   exit 0 when the network function is configured
 #
 # Settings (all optional), read from /etc/default/fpd-hid-bridge and then from
 # /var/lib/micropanel/fpd-hid-bridge.conf (persistent, wins):
-#   FPD_GADGET_NCM=1     add a CDC-NCM network function
+#   FPD_GADGET_NCM=0     no CDC-NCM network function (default 1)
 #   FPD_BRIDGE_OPTS=...  extra fpd-hid-bridge options (--swap-xy, --width-mm=...);
 #                        used for the touch descriptor here and by the daemon,
 #                        so descriptor and reports always agree
@@ -26,7 +28,9 @@ for f in /etc/default/fpd-hid-bridge /var/lib/micropanel/fpd-hid-bridge.conf; do
 	# shellcheck disable=SC1090
 	[ -r "$f" ] && . "$f"
 done
-FPD_GADGET_NCM=${FPD_GADGET_NCM:-0}
+FPD_GADGET_NCM=${FPD_GADGET_NCM:-1}
+NCM_IF=usb0
+NCM_ADDR=10.83.83.1/30
 FPD_BRIDGE_OPTS=${FPD_BRIDGE_OPTS:-$("$HERE/fpd-bridge-opts.sh" 2>/dev/null || true)}
 
 # Linux Foundation "Multifunction Composite Gadget": internal proof of concept
@@ -52,6 +56,15 @@ wait_for() {
 }
 
 have_udc() { [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; }
+
+# Fixed MACs from the Pi serial, so the host keeps one connection profile:
+# both locally administered (02:/06:), the same 5 bytes after the first.
+mac() {
+	h=$(serial | sha1sum | cut -c1-10)
+	echo "$1:$(echo "$h" | sed 's/../&:/g; s/:$//')"
+}
+
+have_ncm_if() { [ -d "/sys/class/net/$NCM_IF" ]; }
 
 up() {
 	modprobe libcomposite
@@ -110,13 +123,35 @@ up() {
 	"$BRIDGE" --print-ctrl-desc >"$f/report_desc"
 	ln -s "$f" "$G/configs/c.1/"
 
+	# interface 2 (+ data): CDC-NCM network link, after the HID interfaces so
+	# their numbers stay as in 0.1.0. A missing ncm function (kernel without
+	# usb_f_ncm) is logged; touch and control still come up.
+	ncm=0
 	if [ "$FPD_GADGET_NCM" = 1 ]; then
-		mkdir -p "$G/functions/ncm.usb0"
-		ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
+		f="$G/functions/ncm.usb0"
+		if mkdir -p "$f" 2>/dev/null; then
+			mac 02 >"$f/dev_addr"
+			mac 06 >"$f/host_addr"
+			ln -s "$f" "$G/configs/c.1/"
+			ncm=1
+		else
+			echo "fpd-usb-gadget: no ncm function in this kernel; no network link" >&2
+		fi
 	fi
 
 	echo "$udc" >"$G/UDC"
-	echo "fpd-usb-gadget: up on $udc (ncm=$FPD_GADGET_NCM, opts: ${FPD_BRIDGE_OPTS:-none})"
+
+	# The network link must never stop touch and control coming up: a usb0
+	# that does not appear is logged and left alone.
+	if [ "$ncm" = 1 ]; then
+		if wait_for 5 have_ncm_if; then
+			{ ip addr replace "$NCM_ADDR" dev "$NCM_IF" && ip link set "$NCM_IF" up; } ||
+				echo "fpd-usb-gadget: could not configure $NCM_IF" >&2
+		else
+			echo "fpd-usb-gadget: $NCM_IF did not appear; no network link" >&2
+		fi
+	fi
+	echo "fpd-usb-gadget: up on $udc (ncm=$ncm, opts: ${FPD_BRIDGE_OPTS:-none})"
 }
 
 down() {
@@ -148,9 +183,15 @@ status)
 	if [ -d "$G" ]; then
 		echo "gadget: present, UDC=$(cat "$G/UDC")"
 		for s in /sys/class/udc/*/state; do echo "udc state: $(cat "$s")"; done
+		if have_ncm_if; then
+			echo "network: $(ip -br addr show dev "$NCM_IF" 2>/dev/null)"
+		else
+			echo "network: no $NCM_IF"
+		fi
 	else
 		echo "gadget: absent"
 	fi
 	;;
-*) echo "usage: $0 up|down|status|run-bridge [bridge options]" >&2; exit 2 ;;
+ncm-enabled) [ "$FPD_GADGET_NCM" = 1 ] ;;
+*) echo "usage: $0 up|down|status|ncm-enabled|run-bridge [bridge options]" >&2; exit 2 ;;
 esac

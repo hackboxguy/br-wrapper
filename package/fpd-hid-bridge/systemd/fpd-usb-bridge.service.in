@@ -4,6 +4,9 @@ Documentation=file://@FPD_DOC_DIR@/README.md
 # The touch device's ranges go into the HID descriptor, so the himax driver
 # must be up; the script waits for it.
 After=systemd-modules-load.service systemd-udevd.service
+# Not during the RH850 cold re-init (dip-switch-resolution.service is a oneshot,
+# so "after" it means after the re-init; display-hub review M1c).
+After=dip-switch-resolution.service
 Before=fpd-hid-bridge.service
 
 [Service]

@@ -20,7 +20,7 @@ install(PROGRAMS
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-foreach(unit fpd-usb-bridge.service fpd-hid-bridge.service qt-demo-launcher-video-source.conf)
+foreach(unit fpd-usb-bridge.service fpd-hid-bridge.service fpd-usb-dhcp.service qt-demo-launcher-video-source.conf)
     configure_file(systemd/${unit}.in ${CMAKE_CURRENT_BINARY_DIR}/${unit} @ONLY)
 endforeach()
 
@@ -28,6 +28,7 @@ if(NOT DEFINED INSTALL_SYSTEMD_SERVICES OR INSTALL_SYSTEMD_SERVICES)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-bridge.service
         ${CMAKE_CURRENT_BINARY_DIR}/fpd-hid-bridge.service
+        ${CMAKE_CURRENT_BINARY_DIR}/fpd-usb-dhcp.service
         DESTINATION lib/systemd/system
     )
 endif()
@@ -38,6 +39,7 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/qt-demo-launcher-video-source.conf
     README.md
     host/70-fpd-hid-bridge.rules
+    etc/90-fpd-usb0.conf
     DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge
 )
 install(PROGRAMS host/fpd-ctl DESTINATION ${CMAKE_INSTALL_DATADIR}/fpd-hid-bridge)

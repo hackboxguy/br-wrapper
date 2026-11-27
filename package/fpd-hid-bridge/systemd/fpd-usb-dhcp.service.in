@@ -1,0 +1,25 @@
+[Unit]
+Description=FPD remote display: DHCP for the USB network link (host gets 10.83.83.2, no gateway, no DNS)
+Documentation=file://@FPD_DOC_DIR@/README.md
+# Starts and stops with the gadget, also on a video-source switch
+# (WantedBy below); the gadget script gives usb0 10.83.83.1/30.
+BindsTo=fpd-usb-bridge.service
+After=fpd-usb-bridge.service dip-switch-resolution.service
+
+[Service]
+Type=simple
+ExecCondition=@FPD_BIN_DIR@/fpd-bridge-mode.sh is-external
+ExecCondition=@FPD_BIN_DIR@/fpd-usb-gadget.sh ncm-enabled
+# One lease (/30), no DNS (--port=0), empty router and DNS options: the host
+# never routes or resolves through the Pi. --bind-dynamic follows usb0 when the
+# gadget re-creates it (a plain --bind-interfaces binds once, at start).
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null \
+    --interface=usb0 --bind-dynamic --except-interface=lo --port=0 \
+    --dhcp-authoritative --dhcp-range=10.83.83.2,10.83.83.2,255.255.255.252,10m \
+    --dhcp-option=option:router --dhcp-option=option:dns-server \
+    --dhcp-leasefile=/run/fpd-usb-dhcp.leases
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=fpd-usb-bridge.service
