@@ -134,8 +134,9 @@ Bridge, USB, display and firmware facts.
   - `net.lease` is `null` while no lease has been handed out.
   - `web_url` is `null` when display-hub-web is not active.
   - `hub` says where the display parts came from:
-    - `"up"`: the hub answered.
-    - `"down"`: the socket is missing or there was no reply.
+    - `"up"`: the hub answered (inside the §7 floor: answered earlier and is still connected).
+    - `"down"`: the socket is missing or there was no reply, also when the parts come from the
+      cache inside the floor and the hub has gone since.
     - `"busy"`: the hub answered `busy`, for example the display bus reserved during a flash or the
       boot re-init, or the bridge's own `in_flight` / `backoff`.
   - `age_s` is the age of the hub data: the bridge's own cache age plus the hub's `age_ms` (the

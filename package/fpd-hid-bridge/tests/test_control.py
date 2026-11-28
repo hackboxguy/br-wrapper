@@ -257,6 +257,17 @@ class Channel0(Base):
         self.assertGreaterEqual(r["data"]["age_s"], 4.0)
         self.assertEqual(self.hub.count("display.get_info"), 1)
 
+    def test_get_info_cached_after_the_hub_went_away_says_down(self):
+        """Rig R3: inside the 10 s floor the cached parts stay, but hub is "down", not "up"."""
+        b = self.start()
+        self.assertEqual(b.call(0, {"command": "get_info"})["data"]["hub"], "up")
+        self.hub.close()
+        self.hub = None
+        time.sleep(0.3)
+        d = b.call(0, {"command": "get_info"})["data"]
+        self.assertEqual((d["hub"], d["display_mcu"]["version"]), ("down", "1.12"))
+        self.assertIsNotNone(d["age_s"])
+
     def test_link_status_from_hub_and_sysfs_fallback(self):
         b = self.start()
         d = b.call(0, {"command": "link_status"})["data"]

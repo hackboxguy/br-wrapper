@@ -1127,7 +1127,8 @@ static cJSON *cmd_get_info(const struct touch_info *ti)
 	case RD_OK:
 		info = r.data;
 		age = r.age_s;
-		hubst = r.display_busy ? "busy" : "up";
+		/* a cache hit inside the floor asks nobody: with the hub gone since, say so (rig R3) */
+		hubst = r.display_busy ? "busy" : hub.fd < 0 ? "down" : "up";
 		break;
 	case RD_ERR:
 		hubst = is_busy(r.err, NULL) ? "busy" : "up";
