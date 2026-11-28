@@ -190,6 +190,11 @@ class Base(unittest.TestCase):
     def start(self, extra=()):
         self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra)
         time.sleep(0.3)
+        # the unsolicited start-up message comes first (§8); tests see the stream after it
+        m = self.b.recv_msg(2.0)
+        self.assertIsNotNone(m, "no start-up message")
+        self.b.hello = json.loads(m[2])
+        self.assertEqual(m[:2], (3, 0))
         return self.b
 
     def tearDown(self):
@@ -601,6 +606,15 @@ class Channel3(Base):
         self.assertIn({"event": "device", "data": {"device": "fpga_new", "state": "absent"}}, b.events)
 
 
+class Channel3Started(Base):
+    def test_started_message_at_start_up(self):
+        """§8: one bridge/started message at start-up, outside any subscription, and no other."""
+        b = self.start()
+        self.assertEqual(b.hello, {"event": "bridge", "data": {"started": True, "version": "0.2.0",
+                                                              "profile": "service"}})
+        self.assertFalse(b.wait_events(1.5, until=lambda ev: ev), "nothing else unsubscribed")
+
+
 class Channel3HubAbsent(Base):
     hub_up = False
 
@@ -760,6 +774,68 @@ class FpdCtl(Base):
             self.assertEqual(m[2]["event"], "brightness")
         finally:
             stop.append(1)
+            t.join(1)
+            ctl_end.close()
+            relay_end.close()
+
+    def test_events_subscribe_again_after_a_bridge_restart(self):
+        """A restart of the bridge alone keeps the host's node: fpd-ctl events subscribes again
+        on the bridge's start-up message and goes on receiving events."""
+        import io
+        import threading
+        mod = load_fpd_ctl()
+        cur = [self.start()]
+        ctl_end, relay_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stop = []
+
+        def relay():
+            import select
+            while not stop:
+                b = cur[0]
+                try:
+                    r, _, _ = select.select([relay_end, b.host], [], [], 0.1)
+                    if relay_end in r:
+                        b.host.send(relay_end.recv(65)[1:])
+                    if b.host in r:
+                        d = b.host.recv(64)
+                        if d:
+                            relay_end.send(d)
+                except (OSError, ValueError):
+                    time.sleep(0.05)   # the bridge is being swapped
+        t = threading.Thread(target=relay, daemon=True)
+        t.start()
+        out = io.StringIO()
+        done = []
+        loop = None
+        try:
+            c = mod.Bridge.__new__(mod.Bridge)
+            c.fd, c.seq, c.hub_id, c.events = ctl_end.fileno(), 0, 1000, []
+            self.assertEqual(mod.subscribe(c, ["brightness"])["status"], "success")
+            loop = threading.Thread(target=mod.events_loop, args=(c, ["brightness"], out, lambda: done),
+                                    daemon=True)
+            loop.start()
+            time.sleep(1.5)
+            self.assertIn('"brightness"', out.getvalue(), "the snapshot")
+            # restart the bridge alone: a new process on a new "node", the host fd stays
+            old = cur[0]
+            old.stop()
+            b2 = Bridge(self.tmp, self.hub_path, self.als_path)
+            self.b = b2
+            cur[0] = b2
+            n = self.als.count("get_status")
+            time.sleep(2.5)
+            self.assertIn('"event": "bridge"', out.getvalue())
+            self.assertGreaterEqual(self.als.count("get_status"), n + 1, "polling again: subscribed")
+            self.als.replies["get_status"]["brightness"] = 77
+            deadline = time.monotonic() + 3
+            while '"percent": 77' not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertIn('"percent": 77', out.getvalue(), "events from the restarted bridge")
+        finally:
+            done.append(1)
+            stop.append(1)
+            if loop:
+                loop.join(3)   # it checks done once per recv (1 s); then the fds can go
             t.join(1)
             ctl_end.close()
             relay_end.close()

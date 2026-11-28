@@ -137,6 +137,29 @@ def als(b, command, **params):
     return b.call(CH_ALS, json.dumps(req))
 
 
+def subscribe(b, names):
+    r = b.call(CH_EVENTS, json.dumps({"subscribe": names}))
+    if r.get("status") == "success":
+        print("subscribed: " + " ".join(r["data"]["subscribed"]), file=sys.stderr)
+    return r
+
+
+def events_loop(b, names, out=sys.stdout, until=None):
+    """Prints every event; subscribes again when the bridge says it (re)started: a restart of
+    fpd-hid-bridge alone keeps the USB device, so nothing else tells the host its subscription
+    is gone (protocol §8). Returns when until() is true (tests), else runs until Ctrl-C."""
+    while not (until and until()):
+        pending, b.events = b.events, []
+        m = b.recv(1.0)
+        if m and m[0] == CH_EVENTS and m[1] == 0:
+            pending.append(m[2])
+        for e in pending:
+            print(json.dumps(e), file=out, flush=True)
+            if e.get("event") == "bridge" and (e.get("data") or {}).get("started"):
+                print("fpd-ctl: the bridge restarted, subscribing again", file=sys.stderr)
+                subscribe(b, names)
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
         print(__doc__)
@@ -204,19 +227,12 @@ def main(argv):
         return 1
     elif cmd == "events":
         names = args or EVENTS
-        r = b.call(CH_EVENTS, json.dumps({"subscribe": names}))
+        r = subscribe(b, names)
         if r.get("status") != "success":
             print(json.dumps(r, indent=2))
             return 1
-        print("subscribed: " + " ".join(r["data"]["subscribed"]), file=sys.stderr)
         try:
-            while True:
-                for e in b.events:
-                    print(json.dumps(e), flush=True)
-                b.events = []
-                m = b.recv(1.0)
-                if m and m[0] == CH_EVENTS and m[1] == 0:
-                    print(json.dumps(m[2]), flush=True)
+            events_loop(b, names)
         except KeyboardInterrupt:
             try:
                 b.call(CH_EVENTS, '{"subscribe":[]}')   # stop the bridge's polling now

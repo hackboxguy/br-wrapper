@@ -91,7 +91,9 @@ The contract, with every field and error, is `docs/hid-control-protocol.md`. In 
 - **Channel 2, display-hub**: hub protocol v1 requests under the bridge's allowlist (no `fpga.*`,
   `ioc.*`, `reg.*`, `hub.get_trace`, `hub.subscribe`), with the bridge's own ids towards the hub.
 - **Channel 3, events**: `{"subscribe":[...]}` for `brightness`, `mode`, `privacy`,
-  `panel_power`, `device`; events arrive with `seq` 0.
+  `panel_power`, `device`; events arrive with `seq` 0. At start-up the bridge sends one unsolicited
+  `bridge` / `started` event, so a host whose node stayed open across a bridge restart
+  subscribes again (`fpd-ctl events` does).
 
 **No I²C in the bridge (0.2.0).** The bridge opens no `/dev/i2c-*`: every display access is a
 display-hub request, under the limits of the protocol's §7 (one bus request in flight, the 10 s

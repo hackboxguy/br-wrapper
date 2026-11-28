@@ -886,6 +886,34 @@ static void ev_flush(int cfd)
 	ev_dropped = 0;
 }
 
+/* Once at start-up, unsolicited and outside any subscription: a host tool that kept the node open
+ * across a bridge restart (the gadget stays, the host sees no device change) learns that its
+ * subscription is gone and subscribes again (§8). Only when the node takes it at once: a report
+ * left unread by the last run must not hold up the start by the 1 s send wait. */
+static void ev_started(int cfd)
+{
+	struct pollfd p = { .fd = cfd, .events = POLLOUT };
+	cJSON *e, *d;
+	char *s;
+
+	if (poll(&p, 1, 0) != 1 || !(p.revents & POLLOUT)) {
+		DBG("events: node busy at start, no started message");
+		return;
+	}
+	e = cJSON_CreateObject();
+	d = cJSON_CreateObject();
+	cJSON_AddStringToObject(e, "event", "bridge");
+	cJSON_AddTrueToObject(d, "started");
+	cJSON_AddStringToObject(d, "version", BRIDGE_VERSION);
+	cJSON_AddStringToObject(d, "profile", o.profile);
+	cJSON_AddItemToObject(e, "data", d);
+	s = cJSON_PrintUnformatted(e);
+	if (s)
+		ctrl_send(cfd, CH_EVENTS, 0, s, strlen(s));
+	free(s);
+	cJSON_Delete(e);
+}
+
 /* als-dimmer get_status (no I2C, review M3), 1 Hz while brightness / mode / privacy is
  * subscribed. Never get_ld_status. */
 static void poll_als(void)
@@ -1649,6 +1677,7 @@ void *ctrl_thread(void *arg)
 		LOG("ctrl: out of memory");
 		goto out;
 	}
+	ev_started(cx->cfd);
 	while (!stop) {
 		struct pollfd p[3];
 		double t, next;
