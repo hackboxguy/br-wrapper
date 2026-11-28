@@ -686,6 +686,10 @@ static struct { const char *name; char state[16]; } devs[] = {
 static char *evq[EVQ_MAX];
 static int evq_n;
 static unsigned long ev_dropped;
+/* When the last event written must have been taken by the host (0: nothing pending). hidg
+ * holds one report: a host whose tool exited without unsubscribing leaves that report there,
+ * and the node stays unwritable (no POLLOUT) until something opens it again. */
+static double unread_check;
 static double als_due, hubpoll_due;
 
 static void ev_push(const char *name, cJSON *data)
@@ -828,9 +832,36 @@ static void set_subscription(unsigned mask)
 		reread_due = now_ms();   /* the snapshot: a (cached) panel.get_power */
 }
 
+/* The host stopped reading (its tool exited without unsubscribing): every further event would
+ * block this thread for 1 s, and the polls would go on for nobody. It subscribes again after it
+ * reopens. */
+static void ev_host_gone(int from)
+{
+	LOG("events: host not reading, subscriptions dropped");
+	for (int i = from; i < evq_n; i++)
+		free(evq[i]);
+	evq_n = 0;
+	ev_dropped = 0;
+	unread_check = 0;
+	set_subscription(0);
+}
+
+/* 1 s after the last event: still not taken by the host (rig, 14.6": a single unread event
+ * never made a later write fail, so the subscriptions and polls stayed until the next change) */
+static void ev_check_unread(int cfd, double t)
+{
+	struct pollfd p = { .fd = cfd, .events = POLLOUT };
+
+	if (!unread_check || t < unread_check)
+		return;
+	unread_check = 0;
+	if (sub && poll(&p, 1, 0) == 0)
+		ev_host_gone(0);
+}
+
 static void ev_flush(int cfd)
 {
-	int i;
+	int i, n = evq_n;
 
 	for (i = 0; i < evq_n; i++) {
 		if (ctrl_send(cfd, CH_EVENTS, 0, evq[i], strlen(evq[i])) < 0)
@@ -838,16 +869,11 @@ static void ev_flush(int cfd)
 		free(evq[i]);
 	}
 	if (i < evq_n) {
-		/* The host stopped reading (its tool exited without unsubscribing): every further
-		 * event would block this thread for 1 s. It subscribes again after it reopens. */
-		LOG("events: host not reading, subscriptions dropped");
-		for (; i < evq_n; i++)
-			free(evq[i]);
-		evq_n = 0;
-		ev_dropped = 0;
-		set_subscription(0);
+		ev_host_gone(i);
 		return;
 	}
+	if (n)
+		unread_check = now_ms() + 1000;
 	evq_n = 0;
 	if (ev_dropped && sub) {
 		cJSON *d = cJSON_CreateObject();
@@ -1655,7 +1681,10 @@ void *ctrl_thread(void *arg)
 		ev_flush(cx->cfd);
 
 		t = now_ms();
+		ev_check_unread(cx->cfd, t);
 		next = t + 1000;   /* the stop flag is seen within 1 s */
+		if (unread_check)
+			next = min_d(next, unread_check);
 		if (sub & EV_ALS)
 			next = min_d(next, als_due);
 		if (sub & EV_HUB)

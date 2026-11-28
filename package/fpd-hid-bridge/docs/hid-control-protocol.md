@@ -334,9 +334,17 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
 - **Events wait behind a request.** While the bridge handles a request (up to 3 s, §7), events are
   queued and sent after its reply, each as a whole message.
 - **A host that stops reading** (its tool exited without unsubscribing) loses its subscriptions:
-  when an event cannot be sent within 1 s, the bridge drops them and stops polling. A host
-  subscribes again after every open anyway. **Not yet tested on real hidg** (the host tests use a
-  socketpair, which does not block like an unread hidg node); part of the part-C rig check.
+  when an event has not been taken by the host 1 s after it was written (the control node is
+  still not writable), or a later one cannot be sent within 1 s, the bridge drops them and stops
+  polling. A host subscribes again after every open anyway.
+  - Tested on real hidg (14.6" rig, part C): f_hid holds one report, so a single unread event
+    never made a later write fail. The first check alone left the subscriptions, and the polls,
+    in place until the next change. With the check, the drop follows about 1 s after the first
+    unread event.
+  - A host tool that keeps the node open without reading is not detected: the host's hidraw
+    buffers the reports itself.
+  - After a drop, the unread event is the first report the next opener reads; `fpd-ctl` drains
+    the node when it opens it.
 - **Without the hub**, subscribing to `panel_power` or `device` still succeeds; there are no hub
   events until it appears (`{"device":"hub","state":"present"}`). The bridge tries to connect
   at most once per 2 s.
