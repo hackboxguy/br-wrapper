@@ -136,8 +136,22 @@ Rules, checked in review:
    without unsubscribing); the host subscribes again after it reopens.
 4. **SIGTERM** sets a flag that both threads check at least once a second. The main thread then
    joins the control thread, which finishes the request in flight (at most 3 s) and exits.
-5. **A hidg read or write that fails with ENODEV, ESHUTDOWN or EPIPE** (the gadget was removed
-   under the daemon) makes the bridge exit 1, and `Restart=on-failure` starts it on the new gadget.
+5. **A hidg read or write that fails with ENODEV or EPIPE**, or end of file (the gadget was
+   removed under the daemon), makes the bridge exit 1, and `Restart=on-failure` starts it on the
+   new gadget.
+   - **ESHUTDOWN is a host reset** of the link (the host re-enumerating, e.g. while it boots: the
+     NUC's boot resets it twice). While the gadget stays bound (its `UDC` set, the same node), the
+     bridge waits until the UDC's `state` is `configured` again, reopens the node and carries on.
+     The control side drops its subscriptions, because the host's tools lost their nodes.
+   - One reset makes f_hid fail a burst of reads (its aborted requests; about 10 when the NUC
+     de-authorized the device, and the UDC state stays `configured` meanwhile). ESHUTDOWNs with no
+     report through in between count as one reset. "link back" is logged at the first report
+     that goes through.
+   - There is no time limit (an unplugged host may come back), and stop is seen within 200 ms.
+   - It exits 1 as before when the gadget is gone, after 10 host resets within 30 s, or with no
+     report through for about 60 s of ESHUTDOWNs, so a host
+     that keeps resetting cannot run into systemd's start limit. A restart after each reset
+     could, and then nothing brought control back.
 
 A thread rather than a non-blocking state machine, because the backend calls are request/reply
 code that is simplest and easiest to test written as blocking calls with timeouts.

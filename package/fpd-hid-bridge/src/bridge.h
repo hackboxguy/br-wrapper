@@ -22,6 +22,7 @@ struct opts {
 	const char *leases;        /* fpd-usb-dhcp's lease file, for "net.lease" */
 	int web_port;              /* display-hub-web's port, for "web_url" */
 	const char *sysfs_params;  /* hh983_serializer parameters, link_status fallback */
+	const char *udc_dir;       /* /sys/class/udc: the UDC's state after a host reset */
 	int width_mm, height_mm;
 	int swap_xy, invert_x, invert_y;
 	int no_grab;
@@ -46,11 +47,28 @@ void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 int gadget_gone(int err);
 
+/* A host reset of the USB link (ESHUTDOWN on a hidg node; the host re-enumerating, e.g. while it
+ * boots) is not the gadget going away: the node comes back once the host has configured the
+ * device again. link_recover() waits for that (no time limit: an unplugged host may come back
+ * any time; stop is seen within 200 ms), then reopens path into *fd (path NULL: the fd stays,
+ * tests). -1: the gadget is really gone (UDC unbound, the node missing or another device), stop,
+ * or the host reset the link more than LINK_RESETS_MAX times within 30 s; the caller exits 1
+ * and systemd takes over, as before. */
+#define LINK_RESETS_MAX 10
+/* f_hid fails a burst of reads (its aborted requests, about 10 on the rig) for one host reset:
+ * ESHUTDOWNs with no report through in between are one reset (logged and counted once; at most
+ * LINK_QUIET_MAX of them, about 60 s). link_ok() after every report that went through. */
+#define LINK_QUIET_MAX 300
+struct link_resets { double at[LINK_RESETS_MAX]; int n; int quiet; double since; };
+int link_recover(const char *who, int *fd, const char *path, unsigned long rdev, struct link_resets *lr);
+void link_ok(const char *who, struct link_resets *lr);
+unsigned long node_rdev(int fd);
+
 /* The touch geometry get_info reports; written once by main() before the control thread
  * starts, read-only afterwards. */
 struct touch_info { int contacts, max_x, max_y; };
 
-struct ctrl_ctx { int cfd; struct touch_info ti; };
+struct ctrl_ctx { int cfd; unsigned long rdev; struct touch_info ti; };
 void *ctrl_thread(void *arg);
 
 #endif

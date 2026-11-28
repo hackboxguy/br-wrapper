@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,20 +48,125 @@ struct opts o = {
 	.leases = "/run/fpd-usb-dhcp.leases",
 	.web_port = 80,
 	.sysfs_params = "/sys/module/hh983_serializer/parameters",
+	.udc_dir = "/sys/class/udc",
 	.width_mm = 323,
 	.height_mm = 182,
 	.profile = "pc-source",
 };
 
 atomic_int stop_flag;
-/* Set when a hidg node reports the gadget gone (ENODEV, ESHUTDOWN, EPIPE): the bridge exits 1
- * and systemd's Restart=on-failure brings it back on the re-created gadget (0.1.0 kept stale
- * fds after a manual fpd-usb-gadget.sh down/up and stopped answering). */
+/* Set when a hidg node reports the gadget gone (ENODEV, EPIPE, end of file; ESHUTDOWN once
+ * link_recover() finds the gadget gone): the bridge exits 1 and systemd's Restart=on-failure
+ * brings it back on the re-created gadget (0.1.0 kept stale fds after a manual
+ * fpd-usb-gadget.sh down/up and stopped answering). A host reset alone (ESHUTDOWN, the gadget
+ * still bound) is ridden out in place: rig, 14.6", the NUC's boot reset the link twice. */
 atomic_int fatal_flag;
 
 int gadget_gone(int err)
 {
 	return err == ENODEV || err == ESHUTDOWN || err == EPIPE;
+}
+
+static int read_word(const char *path, char *buf, size_t len)
+{
+	FILE *f = fopen(path, "re");
+	int ok = f && fgets(buf, (int)len, f);
+
+	if (f)
+		fclose(f);
+	if (!ok)
+		return -1;
+	buf[strcspn(buf, " \t\r\n")] = 0;
+	return 0;
+}
+
+unsigned long node_rdev(int fd)
+{
+	struct stat st;
+
+	return fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) ? (unsigned long)st.st_rdev : 0;
+}
+
+static double mono_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* 0: the gadget is still there (UDC bound, the same node); -1: gone */
+static int gadget_still_there(const char *path, unsigned long rdev, char *udc, size_t len)
+{
+	char p[512];
+	struct stat st;
+
+	snprintf(p, sizeof(p), "%s/UDC", o.gadget_dir);
+	if (read_word(p, udc, len) < 0 || !udc[0])
+		return -1;
+	if (path && (stat(path, &st) < 0 || (rdev && (unsigned long)st.st_rdev != rdev)))
+		return -1;
+	return 0;
+}
+
+int link_recover(const char *who, int *fd, const char *path, unsigned long rdev, struct link_resets *lr)
+{
+	double t0 = mono_s();
+	char udc[128], p[512], state[64];
+	int i, k = 0;
+
+	if (lr->quiet) {   /* the same reset, f_hid's burst of failed reads */
+		if (++lr->quiet > LINK_QUIET_MAX) {
+			LOG("%s: no report through for %.0f s after the host reset the link, exiting",
+			    who, t0 - lr->since);
+			return -1;
+		}
+	} else {
+		for (i = 0; i < lr->n; i++)   /* the resets of the last 30 s */
+			if (t0 - lr->at[i] < 30)
+				lr->at[k++] = lr->at[i];
+		lr->n = k;
+		if (lr->n >= LINK_RESETS_MAX) {
+			LOG("%s: the host reset the link %d times within 30 s, exiting", who, lr->n);
+			return -1;
+		}
+		lr->at[lr->n++] = t0;
+		lr->quiet = 1;
+		lr->since = t0;
+		LOG("%s: the host reset the link; waiting until it configures the device again", who);
+	}
+	for (;;) {
+		usleep(200 * 1000);   /* the UDC state is stale for a moment after the reset */
+		if (stop)
+			return -1;
+		if (gadget_still_there(path, rdev, udc, sizeof(udc)) < 0) {
+			LOG("%s: the gadget is gone, exiting", who);
+			return -1;
+		}
+		snprintf(p, sizeof(p), "%s/%s/state", o.udc_dir, udc);
+		if (read_word(p, state, sizeof(state)) == 0 && !strcmp(state, "configured"))
+			break;
+	}
+	if (path) {
+		int nfd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+		if (nfd < 0) {
+			LOG("%s: reopen %s: %s, exiting", who, path, strerror(errno));
+			return -1;
+		}
+		close(*fd);
+		*fd = nfd;
+	}
+	DBG("%s: node reopened", who);
+	return 0;
+}
+
+void link_ok(const char *who, struct link_resets *lr)
+{
+	if (!lr->quiet)
+		return;
+	LOG("%s: link back after %.1f s (first report through)", who, mono_s() - lr->since);
+	lr->quiet = 0;
 }
 
 void logf_(const char *fmt, ...)
@@ -445,6 +551,7 @@ static void usage(const char *p)
 		"  --leases=PATH           fpd-usb-dhcp's lease file (default /run/fpd-usb-dhcp.leases)\n"
 		"  --web-port=N            display-hub-web's port, for web_url (default 80)\n"
 		"  --sysfs-params=PATH     hh983_serializer parameters (link_status without the hub)\n"
+		"  --udc-dir=PATH          the UDC class directory (default /sys/class/udc)\n"
 		"  --i2c=PATH              ignored since 0.2.0 (the display is reached through display-hub)\n"
 		"  --width-mm=N --height-mm=N   active area (default 323 x 182)\n"
 		"  --swap-xy --invert-x --invert-y\n"
@@ -484,6 +591,7 @@ int main(int argc, char **argv)
 		{ "leases", required_argument, 0, 22 },
 		{ "web-port", required_argument, 0, 23 },
 		{ "sysfs-params", required_argument, 0, 24 },
+		{ "udc-dir", required_argument, 0, 25 },
 		{ "help", no_argument, 0, 'h' },
 		{ 0, 0, 0, 0 }
 	};
@@ -492,6 +600,8 @@ int main(int argc, char **argv)
 	struct ctrl_ctx cx;
 	pthread_t ctid;
 	int c, tfd = -1, cfd = -1, have_touch, have_ctrl_thread = 0;
+	unsigned long trdev = 0;
+	struct link_resets tresets = { .n = 0 };
 	uint8_t rep[1 + 6 * MAX_CONTACTS + 3];
 
 	while ((c = getopt_long(argc, argv, "vh", lo, NULL)) != -1) {
@@ -522,6 +632,7 @@ int main(int argc, char **argv)
 		case 22: o.leases = optarg; break;
 		case 23: o.web_port = atoi(optarg); break;
 		case 24: o.sysfs_params = optarg; break;
+		case 25: o.udc_dir = optarg; break;
 		case 'v': o.verbose = 1; break;
 		default: usage(argv[0]); return c == 'h' ? 0 : 2;
 		}
@@ -556,6 +667,8 @@ int main(int argc, char **argv)
 		tfd = open(o.hidg_touch, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (tfd < 0)
 			LOG("%s: %s (touch disabled)", o.hidg_touch, strerror(errno));
+		else
+			trdev = node_rdev(tfd);
 	}
 	if (o.hidg_ctrl_fd >= 0) {
 		cfd = o.hidg_ctrl_fd;
@@ -574,6 +687,7 @@ int main(int argc, char **argv)
 	    o.no_touch ? "not used" : have_touch && tfd >= 0 ? "on" : "off", cfd >= 0 ? "on" : "off");
 	if (cfd >= 0) {
 		cx.cfd = cfd;
+		cx.rdev = node_rdev(cfd);
 		cx.ti = (struct touch_info){ have_touch ? t.slots : 0, have_touch ? out_max_x(&t) : 0,
 					     have_touch ? out_max_y(&t) : 0 };
 		if (pthread_create(&ctid, NULL, ctrl_thread, &cx) == 0)
@@ -619,8 +733,14 @@ int main(int argc, char **argv)
 			if (w == len) {
 				touch_sent(&t);
 				t.sent++;
+				link_ok("touch", &tresets);
 			} else if (w < 0 && errno == EAGAIN) {
 				t.eagain++;
+			} else if (w < 0 && errno == ESHUTDOWN) {
+				if (link_recover("touch", &tfd, o.hidg_touch, trdev, &tresets) < 0 && !stop) {
+					set_fatal();
+					set_stop();
+				}
 			} else if (w < 0 && gadget_gone(errno)) {
 				LOG("touch: write: %s: the gadget is gone, exiting", strerror(errno));
 				set_fatal();

@@ -62,6 +62,11 @@ static double now_ms(void)
 
 /* ================================================================== framing */
 
+/* Set on ESHUTDOWN from the control node (the host reset the link): every send fails at once
+ * until the thread's loop has run link_recover(). */
+static int link_reset;
+static struct link_resets resets;
+
 static int ctrl_send(int fd, int ch, int seq, const char *msg, size_t len)
 {
 	size_t off = 0;
@@ -71,6 +76,8 @@ static int ctrl_send(int fd, int ch, int seq, const char *msg, size_t len)
 		size_t k = len - off > CTRL_PAYLOAD ? CTRL_PAYLOAD : len - off;
 		struct pollfd p = { .fd = fd, .events = POLLOUT };
 
+		if (link_reset)
+			return -1;
 		r[0] = (uint8_t)ch;
 		r[1] = (uint8_t)seq;
 		r[2] = (off == 0 ? CTRL_FIRST : 0) | (off + k == len ? CTRL_LAST : 0);
@@ -81,8 +88,12 @@ static int ctrl_send(int fd, int ch, int seq, const char *msg, size_t len)
 			LOG("ctrl: host not reading, message dropped");
 			return -1;
 		}
-		if (write(fd, r, sizeof(r)) != sizeof(r)) {
-			if (gadget_gone(errno) && !fatal) {
+		if (write(fd, r, sizeof(r)) == sizeof(r)) {
+			link_ok("ctrl", &resets);
+		} else {
+			if (errno == ESHUTDOWN) {
+				link_reset = 1;
+			} else if (gadget_gone(errno) && !fatal) {
 				LOG("ctrl: write: %s: the gadget is gone, exiting", strerror(errno));
 				set_fatal();
 				set_stop();
@@ -1624,6 +1635,7 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch_info *ti)
 	while ((n = read(cfd, r, sizeof(r))) > 0) {
 		size_t k;
 
+		link_ok("ctrl", &resets);
 		if (stop)
 			return;
 		if (n < CTRL_HDR_LEN)
@@ -1650,6 +1662,10 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch_info *ti)
 			m->active = 0;
 			ctrl_handle(cfd, m, ti);
 		}
+	}
+	if (n < 0 && errno == ESHUTDOWN) {
+		link_reset = 1;
+		return;
 	}
 	if ((n == 0 || (n < 0 && gadget_gone(errno))) && !fatal) {
 		LOG("ctrl: read: %s: the gadget is gone, exiting", n == 0 ? "end of file" : strerror(errno));
@@ -1754,6 +1770,25 @@ void *ctrl_thread(void *arg)
 			als.n = 0;   /* a late reply to a request that timed out */
 		if (p[0].revents & (POLLIN | POLLERR | POLLHUP))
 			ctrl_read(cx->cfd, m, &cx->ti);
+		if (link_reset) {
+			/* the host's tools lost their nodes with the reset: they subscribe again */
+			for (int i = 0; i < evq_n; i++)
+				free(evq[i]);
+			evq_n = 0;
+			ev_dropped = 0;
+			unread_check = 0;
+			set_subscription(0);
+			m->active = 0;
+			if (link_recover("ctrl", &cx->cfd, o.hidg_ctrl_fd >= 0 ? NULL : o.hidg_ctrl,
+					 cx->rdev, &resets) < 0) {
+				if (!stop) {
+					set_fatal();
+					set_stop();
+				}
+				break;
+			}
+			link_reset = 0;
+		}
 	}
 out:
 	if (hub.fd >= 0)

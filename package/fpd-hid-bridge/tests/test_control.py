@@ -38,7 +38,7 @@ def setUpModule():
 class Bridge:
     """One bridge process and the host end of its control node."""
 
-    def __init__(self, tmp, hub_path, als_path, extra=()):
+    def __init__(self, tmp, hub_path, als_path, extra=(), env_extra=None):
         self.tmp = tmp
         self.host, dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.openlog = os.path.join(tmp, "openlog")
@@ -47,10 +47,13 @@ class Bridge:
         if SHIM:
             env["LD_PRELOAD"] = SHIM
             env["OPENLOG"] = self.openlog
+            for k, v in (env_extra or {}).items():
+                env[k] = v.replace("{fd}", str(dev.fileno()))
         args = [BRIDGE, "--no-touch", "--profile=service", f"--hidg-ctrl-fd={dev.fileno()}",
                 f"--hub-sock={hub_path}", f"--als-sock={als_path}",
                 f"--gadget-dir={tmp}/gadget", "--usb-if=lo", f"--leases={tmp}/leases",
-                f"--web-port={self.web_port(tmp)}", f"--sysfs-params={tmp}/params", *extra]
+                f"--web-port={self.web_port(tmp)}", f"--sysfs-params={tmp}/params",
+                f"--udc-dir={tmp}/udc", *extra]
         self.err = open(self.errlog, "wb")
         self.p = subprocess.Popen(args, pass_fds=[dev.fileno()], stderr=self.err, env=env)
         dev.close()
@@ -171,6 +174,10 @@ class Base(unittest.TestCase):
             f.write("1000000005d9f56d-svc\n")
         with open(f"{self.tmp}/gadget/strings/0x409/product", "w") as f:
             f.write("FPD Remote Display (14.6-fhd, service)\n")
+        with open(f"{self.tmp}/gadget/UDC", "w") as f:
+            f.write("fake.usb\n")
+        os.makedirs(f"{self.tmp}/udc/fake.usb")
+        self.udc_state("configured")
         os.makedirs(f"{self.tmp}/params")
         for k, v in {"dp_kick_count": 7, "link_lost_count": 8, "link_retrain_count": 9,
                      "bus_wedge_count": 0}.items():
@@ -187,8 +194,8 @@ class Base(unittest.TestCase):
         self.als = FakeAls(self.als_path) if self.als_up else None
         self.b = None
 
-    def start(self, extra=()):
-        self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra)
+    def start(self, extra=(), env_extra=None):
+        self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra, env_extra)
         time.sleep(0.3)
         # the unsolicited start-up message comes first (§8); tests see the stream after it
         m = self.b.recv_msg(2.0)
@@ -196,6 +203,10 @@ class Base(unittest.TestCase):
         self.b.hello = json.loads(m[2])
         self.assertEqual(m[:2], (3, 0))
         return self.b
+
+    def udc_state(self, state):
+        with open(f"{self.tmp}/udc/fake.usb/state", "w") as f:
+            f.write(state + "\n")
 
     def tearDown(self):
         if self.b and self.b.p.poll() is None:
@@ -693,6 +704,80 @@ class Process(Base):
         b.host.shutdown(socket.SHUT_RDWR)
         self.assertEqual(b.p.wait(3), 1)
         self.assertIn("the gadget is gone", b.stderr())
+        b.stop()
+
+    # a host reset: ESHUTDOWN from the shim while the gadget stays bound
+    def start_resettable(self):
+        if not SHIM:
+            self.skipTest("OPENLOG_SHIM not set")
+        self.trigger = f"{self.tmp}/eshutdown"
+        return self.start(env_extra={"FAKE_ESHUTDOWN_FD": "{fd}", "FAKE_ESHUTDOWN_TRIGGER": self.trigger})
+
+    def reset_link(self, b, burst=1):
+        """The host resets the link with a request queued: the bridge's next reads fail."""
+        with open(self.trigger, "w") as f:
+            f.write(f"{burst}\n")
+        return b.send(0, {"command": "link_status"})
+
+    def test_host_reset_burst_is_one_reset(self):
+        """f_hid fails a burst of reads for one reset (rig: about 10 when the NUC de-authorized the
+        device): one reset in the log and the budget, no exit."""
+        b = self.start_resettable()
+        seq = self.reset_link(b, burst=15)
+        m = b.recv_msg(6.0)
+        self.assertEqual(m[:2], (0, seq), "answered once the burst is over")
+        self.assertIsNone(b.p.poll())
+        err = b.stderr()
+        self.assertEqual(err.count("the host reset the link; waiting"), 1, err)
+        self.assertEqual(err.count("ctrl: link back after"), 1, err)
+
+    def test_host_reset_is_ridden_out(self):
+        """ESHUTDOWN with the UDC still bound: no exit; wait for "configured", then go on, with
+        the subscriptions dropped (the host's tools lost their nodes)."""
+        b = self.start_resettable()
+        b.call(3, {"subscribe": ["brightness"]})
+        b.wait_events(1.0)
+        self.udc_state("default")
+        seq = self.reset_link(b)
+        self.assertIsNone(b.recv_msg(1.5), "nothing while the host has not configured the device")
+        self.assertIsNone(b.p.poll(), "still running")
+        polls = self.als.count("get_status")
+        self.udc_state("configured")
+        m = b.recv_msg(2.0)
+        while m and m[:2] == (3, 0):
+            m = b.recv_msg(2.0)
+        self.assertEqual(m[:2], (0, seq), "the queued request is answered after the reset")
+        self.assertEqual(json.loads(m[2])["status"], "success")
+        time.sleep(2.5)
+        self.assertLessEqual(self.als.count("get_status"), polls + 1, "subscriptions dropped")
+        err = b.stderr()
+        self.assertIn("ctrl: the host reset the link; waiting", err)
+        self.assertIn("ctrl: link back after", err)
+        self.assertNotIn("gadget is gone", err)
+        self.assertEqual(b.call(0, {"command": "get_info"})["status"], "success")
+
+    def test_host_reset_with_the_gadget_gone_exits_1(self):
+        b = self.start_resettable()
+        self.udc_state("not attached")
+        self.reset_link(b)
+        time.sleep(0.5)
+        self.assertIsNone(b.p.poll(), "waiting for the host")
+        with open(f"{self.tmp}/gadget/UDC", "w") as f:
+            f.write("\n")   # the gadget unbound (fpd-usb-gadget.sh down)
+        self.assertEqual(b.p.wait(3), 1)
+        self.assertIn("ctrl: the gadget is gone, exiting", b.stderr())
+        b.stop()
+
+    def test_host_resetting_the_link_too_often_exits_1(self):
+        """Bounded: more than 10 resets within 30 s and systemd takes over."""
+        b = self.start_resettable()
+        for i in range(10):
+            seq = self.reset_link(b)
+            m = b.recv_msg(3.0)
+            self.assertEqual(m[:2], (0, seq), f"reset {i + 1} ridden out")
+        self.reset_link(b)
+        self.assertEqual(b.p.wait(3), 1)
+        self.assertIn("the host reset the link 10 times within 30 s, exiting", b.stderr())
         b.stop()
 
     def test_old_i2c_option_is_ignored(self):

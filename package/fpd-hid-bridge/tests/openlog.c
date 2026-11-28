@@ -7,9 +7,15 @@
  *     connect <ms> <path>
  * Covers open, open64, openat, openat64, fopen, fopen64 (glibc's fopen opens internally, not
  * through the interposable open) and connect.
+ *
+ * Also a host reset for the tests: while the file $FAKE_ESHUTDOWN_TRIGGER exists, reads on fd
+ * $FAKE_ESHUTDOWN_FD fail with ESHUTDOWN, as f_hid does when the host resets the link (the data
+ * stays queued for a later read). The file holds how many reads in a row fail (empty: 1; f_hid
+ * fails a burst, its aborted requests); the last one removes it.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -126,4 +132,34 @@ int connect(int fd, const struct sockaddr *a, socklen_t len)
 	if (a && a->sa_family == AF_UNIX)
 		note("connect", ((const struct sockaddr_un *)a)->sun_path);
 	return real(fd, a, len);
+}
+
+ssize_t read(int fd, void *buf, size_t n)
+{
+	static ssize_t (*real)(int, void *, size_t);
+	const char *tfd = getenv("FAKE_ESHUTDOWN_FD"), *trig = getenv("FAKE_ESHUTDOWN_TRIGGER");
+
+	if (!real)
+		real = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+	if (tfd && trig && fd == atoi(tfd)) {
+		FILE *f = fopen(trig, "r+");
+
+		if (f) {
+			int left = 1;
+
+			if (fscanf(f, "%d", &left) != 1)
+				left = 1;
+			if (left <= 1) {
+				fclose(f);
+				unlink(trig);
+			} else {
+				rewind(f);
+				fprintf(f, "%d\n", left - 1);
+				fclose(f);
+			}
+			errno = ESHUTDOWN;
+			return -1;
+		}
+	}
+	return real(fd, buf, n);
 }
