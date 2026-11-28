@@ -36,8 +36,8 @@ if [ -e "$LOCK" ]; then
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && exit 0
 fi
 
-as_root() {
-    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo -n "$@"; fi
+as_root() {   # BADGE_NO_SUDO=1 is a test seam (tests/badge-fixture.sh)
+    if [ "$(id -u)" -eq 0 ] || [ -n "${BADGE_NO_SUDO:-}" ]; then "$@"; else sudo -n "$@"; fi
 }
 
 # 1. A system image update that fell back - unless the user has already seen
@@ -91,12 +91,52 @@ fpga_cached() {
     [ -z "$(find "$FPGA_LOGS" -name 'update-fpga-*' -newer "$FPGA_CACHE" 2>/dev/null | head -n 1)" ] || return 1
     sed -n 's/^rc=//p' "$FPGA_CACHE"
 }
+# While it scans, the slot check moves the FPGA's 0x1E page pointer. So the scan holds the display
+# flash lock (display-hub and the Stream Deck then stay off the display bus) and pauses
+# als-dimmer, which does not honour that lock and writes its tuning registers on 0x1E (the same as
+# display-hub-web's firmware check). A lock already held - a flash or another check - skips this
+# round and keeps the last answer of this boot.
+FLASH_LOCK=${FLASH_LOCK:-/tmp/target-flash.lock}
+SYSTEMCTL=${SYSTEMCTL:-systemctl}
+ALS_UNIT=${ALS_UNIT:-als-dimmer.service}
+als_stopped=0
+als_restore() {
+    if [ "$als_stopped" = 1 ]; then
+        als_stopped=0
+        as_root "$SYSTEMCTL" start "$ALS_UNIT"
+    fi
+}
+als_pause() {   # only if it runs; bounded: TERM, up to 3 s, KILL
+    "$SYSTEMCTL" -q is-active "$ALS_UNIT" 2>/dev/null || return 0
+    als_stopped=1
+    as_root "$SYSTEMCTL" kill -s TERM "$ALS_UNIT"
+    n=0
+    while [ $n -lt 6 ] && "$SYSTEMCTL" -q is-active "$ALS_UNIT" 2>/dev/null; do sleep 0.5; n=$((n + 1)); done
+    "$SYSTEMCTL" -q is-active "$ALS_UNIT" 2>/dev/null && as_root "$SYSTEMCTL" kill -s KILL "$ALS_UNIT"
+    as_root timeout 10 "$SYSTEMCTL" stop "$ALS_UNIT"
+    as_root "$SYSTEMCTL" reset-failed "$ALS_UNIT" 2>/dev/null
+}
 if [ -x "$FPGA_TOOL" ] && [ -d "$FPGA_DIR" ]; then
     rc=$(fpga_cached)
-    if [ -z "$rc" ] && as_root env LOG_DIR=/tmp/system-update-check "$FPGA_TOOL" --probe >/dev/null 2>&1; then
-        as_root timeout 90 env LOG_DIR=/tmp/system-update-check "$FPGA_TOOL" --check --image-dir "$FPGA_DIR" >/dev/null 2>&1
-        rc=$?
-        case $rc in 0|10) printf 'boot=%s\nrc=%s\n' "$BOOT_ID" "$rc" > "$FPGA_CACHE" 2>/dev/null ;; esac
+    if [ -z "$rc" ]; then
+        # The lock file stays pi's: open it without creating it as root (fs.protected_regular),
+        # create it only as a non-root user, as the flash scripts do.
+        [ -e "$FLASH_LOCK" ] || [ "$(id -u)" -eq 0 ] || : >> "$FLASH_LOCK"
+        if [ -e "$FLASH_LOCK" ] && exec 9<"$FLASH_LOCK" && flock -n 9; then
+            trap 'als_restore' EXIT
+            trap 'als_restore; exit 143' TERM INT HUP
+            if as_root env LOG_DIR=/tmp/system-update-check "$FPGA_TOOL" --probe >/dev/null 2>&1; then
+                als_pause
+                as_root timeout 90 env LOG_DIR=/tmp/system-update-check "$FPGA_TOOL" --check --image-dir "$FPGA_DIR" >/dev/null 2>&1
+                rc=$?
+                als_restore
+                case $rc in 0|10) printf 'boot=%s\nrc=%s\n' "$BOOT_ID" "$rc" > "$FPGA_CACHE" 2>/dev/null ;; esac
+            fi
+            exec 9<&-
+            trap - EXIT TERM INT HUP
+        elif [ -f "$FPGA_CACHE" ] && grep -qx "boot=$BOOT_ID" "$FPGA_CACHE"; then
+            rc=$(sed -n 's/^rc=//p' "$FPGA_CACHE")   # busy: this boot's last answer
+        fi
     fi
     if [ "$rc" = 10 ]; then
         echo "FPGA update available"

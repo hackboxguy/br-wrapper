@@ -42,3 +42,42 @@ rm -f "$work/data/acknowledged-fallback"
 t "no version anywhere, no ack"
 status state=committed
 t "committed"
+
+# --- the FPGA scan: the display flash lock and als-dimmer paused around it ---------------------
+status state=committed
+mkdir -p "$work/fpga"
+cat > "$work/systemctl" <<EOS
+#!/bin/sh
+echo "systemctl \$*" >> "$work/calls"
+case "\$*" in
+    "-q is-active als-dimmer.service") [ -f "$work/als-running" ] ;;
+    "kill -s TERM als-dimmer.service") rm -f "$work/als-running" ;;
+    "start als-dimmer.service") touch "$work/als-running" ;;
+esac
+EOS
+cat > "$work/update-fpga" <<EOS
+#!/bin/sh
+echo "fpga \$1 lock=\$(flock -n "$work/flash.lock" true && echo free || echo held) als=\$([ -f "$work/als-running" ] && echo up || echo down)" >> "$work/calls"
+case "\$1" in --probe) exit 0 ;; --check) exit \${FPGA_RC:-10} ;; esac
+EOS
+chmod +x "$work/systemctl" "$work/update-fpga"
+f() { # <label> [env...]
+    label=$1; shift
+    rm -f "$work/calls"
+    out=$(env AB_UPDATE=/nonexistent UPDATE_IOCS=/nonexistent SYSTEM_IMAGE_SCAN=/nonexistent \
+          UPDATE_FPGA=$work/update-fpga FPGA_IMAGE_DIR=$work/fpga FLASH_LOCK=$work/flash.lock \
+          SYSTEMCTL=$work/systemctl BADGE_NO_SUDO=1 "$@" sh "$check")
+    printf '%-62s [%s]\n' "$label" "$out"
+    sed 's/^/      /' "$work/calls" 2>/dev/null
+}
+touch "$work/flash.lock" "$work/als-running"
+rm -f /tmp/system-update-check.fpga
+f "FPGA outdated, als-dimmer running"
+[ -f "$work/als-running" ] && echo "      als-dimmer is running again"
+rm -f "$work/als-running" /tmp/system-update-check.fpga
+f "FPGA outdated, als-dimmer not running (stays stopped)"
+[ -f "$work/als-running" ] || echo "      als-dimmer still stopped"
+touch "$work/als-running"; rm -f /tmp/system-update-check.fpga
+( exec 8<"$work/flash.lock"; flock 8; sleep 3 ) & sleep 0.5
+f "the flash lock is held: no scan this round"
+wait

@@ -130,7 +130,9 @@ scanner prints a canned bundle (or `SYSTEM_IMAGE_SCAN_FAKE=<file>`), and the rea
 `QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software` (needs the Qt SVG image plugin and the
 QtQuick/QtQuick.Window QML modules), using the stand-in, `tests/fake-systemctl` for the
 preflight (`FAKE_DOWN`, `FAKE_RESTARTED`), canned scans and a canned `update-iocs.sh`.
-`tests/badge-fixture.sh` runs the badge script against fake status and acknowledgement records.
+`tests/badge-fixture.sh` runs the badge script against fake status and acknowledgement records. It also runs the FPGA part against a fake update-fpga.sh and systemctl: the scan holds
+`/tmp/target-flash.lock` (a lock already held skips the round) and pauses als-dimmer around
+`--check` (only if it was running; restarted on every exit path).
 `tests/test_outcome_text.cpp` (QtCore only; `cmake -DBUILD_TESTS=ON`, then `ctest`) checks the
 rolled-back line against status files with and without `refused_reason=`.
 `tests/fake-update-fpga` stands in for `update-fpga.sh` (`FAKE_FPGA_CHECK`, `FAKE_FPGA_END`,
