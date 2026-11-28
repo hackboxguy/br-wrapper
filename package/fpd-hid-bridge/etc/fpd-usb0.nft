@@ -6,15 +6,17 @@
 # Stateless on purpose: no connection tracking (nf_conntrack would then track all of the Pi's
 # traffic while the gadget is up). New inbound connections are refused unless listed; replies to
 # connections the Pi opened pass, because their TCP segments carry ACK.
-#   open:   ssh 22, the web UI 80, DHCP 67 (fpd-usb-dhcp), ICMP / ICMPv6 (ping, neighbour discovery)
-#   closed: everything else, e.g. car-can-emulator 8090, the launcher's 8081, avahi
+#   open:   ssh 22, the web UI 80, DHCP 67 (fpd-usb-dhcp), mDNS 5353 (the web UI's name,
+#           http://display-diagnostics-tool.local/, answered by display-hub-web and avahi),
+#           ICMP / ICMPv6 (ping, neighbour discovery)
+#   closed: everything else, e.g. car-can-emulator 8090, the launcher's 8081
 table inet fpd_usb0
 delete table inet fpd_usb0
 table inet fpd_usb0 {
 	chain input {
 		type filter hook input priority 0; policy accept;
 		iifname "usb0" tcp dport { 22, 80 } accept
-		iifname "usb0" udp dport 67 accept
+		iifname "usb0" udp dport { 67, 5353 } accept
 		iifname "usb0" meta l4proto { icmp, ipv6-icmp } accept
 		iifname "usb0" tcp flags & (syn | ack) == syn drop
 		iifname "usb0" meta l4proto udp drop
