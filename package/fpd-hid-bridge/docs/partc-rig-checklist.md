@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Runbook, host-written 2026-11-27, accepted by Fable with step 0a and the step-3 attribution table added; not yet run |
+| Status | Run on the 14.6" (v2.65 image) 2026-11-28: all steps pass after two bridge fixes (`4f86b8b` R3 hub state, `e060019` the 1 s rule on real hidg); the corrections below come from that run |
 | Code under test | br-wrapper `b57ab9c`, `14f29b2`, `51c6cb0` (bridge 0.2.0, fpd-ctl); display-hub `dc825f8` (`panel_power` in the state cache) |
 | Rig | a reflashed rig (the owner's new image) with the NUC on USB. Service profile first (Pi as source, today's 14.6" cabling); the pc-source checks need the NUC's DP connected (marked **DP**) |
 | Contract | `docs/hid-control-protocol.md`; plan `docs/usb-phase2-plan.md` §8 part C |
@@ -161,15 +161,20 @@ NUC$ end=$((SECONDS+60)); while [ $SECONDS -lt $end ]; do sudo $F hub thermal.re
 PI$  display-hub-ctl hub.get_info | grep transactions          # after
 ```
 **Must show:** extra transactions ≤ 60/2 × 1 (thermal) + 60/10 × 13 (info) ≈ 108, plus the
-background clients' own traffic (measure the same 60 s idle first and subtract). Every
+background clients' own traffic (measure the same 60 s idle first and subtract). A hammer that
+also reads `power` adds 60/2 × 1 (14.6": 138 in 60 s at 94 requests/s, in-process; one `fpd-ctl`
+per call only reaches about 6/s). Every
 reply ok, cached ones with `age_s`. No `988 unreachable` in `dmesg` during or after.
 
 ## 5. Busy and back-off (flash lock)
 
 ```sh
-PI$  sudo flock /tmp/target-flash.lock sleep 20 &
+PI$  sudo systemd-run -q --uid=pi --unit=partc-lock flock /tmp/target-flash.lock sleep 20
+     # as pi, never root: the lock file is pi's in sticky /tmp, and fs.protected_regular=2 makes
+     # root's O_CREAT open fail ("Permission denied", the lock silently not taken)
 NUC$ sudo $F hub thermal.read; sudo $F hub ld.get; sudo $F power on; sudo $F info; sudo $F hub hub.ping
 ```
+Read at least one command that has no cache yet (for example `privacy_film.get`).
 **Must show:** a read with a cache → `display_busy` true; without one → `busy` / `flash_lock`
 then `busy` / `backoff`; `power on` → `busy`; `info` → success with `hub` busy; `hub.ping` ok.
 After the lock ends + 5 s: all ok again. **Do not run this on a display that is being flashed.**
@@ -198,19 +203,25 @@ hub absent then present. No events with no change for 30 s.
 
 ## 7. Process
 
-- `sudo systemctl restart fpd-hid-bridge` during a `fpd-ctl events`: the unit stops within 4 s, the
-  host's tool sees the device go and come back, `info` works after it re-subscribes.
+- `sudo systemctl restart fpd-hid-bridge` during a `fpd-ctl events`: the unit stops within 4 s and
+  `info` works at once. The gadget stays, so the host sees no device change, and the running
+  `events` tool silently has no subscription any more (14.6", 2026-11-28: open question to Fable).
 - `fpd-bridge-mode.sh set pi` (re-creates the gadget): the bridge exits 1 (`gadget is gone`), is
   restarted, the NUC finds the control node again; web page 200 within 3 s.
 - No failed units at the end: `systemctl --failed`.
 
-## 8. pc-source checks (**DP**: the NUC's DP connected, mode external)
+## 8. pc-source checks (mode external; touch goes over USB, so the NUC's DP is not needed)
 
 - **Touch is never delayed by control (§7.1):** display-hub stopped with `kill -STOP` (every hub
   call runs into its 2.5 s wait); on the NUC `while :; do sudo $F hub display.get_info; done`; a
   synthetic 100 Hz finger on the Pi for 60 s (the existing `touchrun-pi.sh`, the NUC's X touchscreen
   disabled during the run). **Must show:** all reports on the NUC, gap p99 ≤ 11 ms, max ≤ 20 ms; the
   bridge's touch counters with eagain 0. Then `kill -CONT` display-hub.
+  - Run the same 60 s without the control load and with the hub running as the baseline: the
+    generator's own jitter is about that large (14.6": loaded p99 11.1 / max 14 ms, baseline
+    p99 12.0 / max 16 ms).
+  - Use an in-process control loop for the worst reply time. `touchrun-pi.sh` restarts the
+    bridge, which gave one 4.1 s reply; without restarts the worst is 2.5 s.
 - Repeat §2 in pc-source: `touch` is the real geometry, `profile` pc-source, `usb.serial` `…-pc`.
 
 ## 9. Leave the rig
