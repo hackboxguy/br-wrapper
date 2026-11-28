@@ -310,8 +310,9 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
     switch, bridge restart). After every (re)open the host subscribes again.
   - **A restart of the bridge alone** (`systemctl restart fpd-hid-bridge`) keeps the gadget, so
     the host sees no device change. The bridge therefore sends, once at start-up and outside any
-    subscription, `{"event":"bridge","data":{"started":true,"version":"0.2.0","profile":"service"}}`
-    on channel 3, `seq` 0. A host that receives it subscribes again (`fpd-ctl events` does).
+    subscription, `{"event":"bridge","data":{"started":true}}` on channel 3, `seq` 0. It is one
+    report: f_hid holds one, and a second fragment would wait 1 s. `get_info` has the version and
+    profile. A host that receives it subscribes again (`fpd-ctl events` does).
     - It is sent only if the node takes it at once. A report left unread by the previous run is
       not waited for, so the start-up is never delayed.
     - A host that opens the node later may read it as its first report. `fpd-ctl` drains the node
@@ -325,7 +326,7 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `privacy` | `{"level":0,"film":false}` | same poll |
   | `panel_power` | `{"on":true}` | the bridge's own `panel.get_power` reads (channels 0 and 2, a real read 1 s after any `panel_power` / `panel.set_power` it handled, and one at subscribing, cached ≥ 2 s), plus the `panel_power` entry of hub `display.get_state` (no I²C), which display-hub names from `dc825f8` on (IOC 0x0100, filled by any client's `panel.get_power` and `panel.set_power`'s read-back). With an older hub, other clients' reads do not show |
   | `device` | `{"device":"ioc","state":"present"\|"absent"}`; `{"device":"fpga","reconfigured":true}`; `{"device":"hub","state":"present"\|"absent"}` | hub `device.state` and `fpga.reconfigured` events, the device presence in the `display.get_state` poll (every 2 s while `panel_power` or `device` is subscribed; `unknown` is not an event), and the bridge's own connection to the hub |
-  | `bridge` | `{"started":true,"version":"0.2.0","profile":"service"}` | the bridge's start-up, sent unsubscribed (see above) |
+  | `bridge` | `{"started":true}` | the bridge's start-up, sent unsubscribed (see above) |
   | `overflow` | `{"dropped":N}` | the bridge's event queue (32) overflowed; the host should re-read state |
 
   Example: `{"event":"brightness","data":{"percent":42,"nits":512.3}}`.

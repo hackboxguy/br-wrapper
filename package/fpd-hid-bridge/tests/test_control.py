@@ -610,8 +610,8 @@ class Channel3Started(Base):
     def test_started_message_at_start_up(self):
         """§8: one bridge/started message at start-up, outside any subscription, and no other."""
         b = self.start()
-        self.assertEqual(b.hello, {"event": "bridge", "data": {"started": True, "version": "0.2.0",
-                                                              "profile": "service"}})
+        self.assertEqual(b.hello, {"event": "bridge", "data": {"started": True}})
+        self.assertNotIn("message dropped", b.stderr(), "one report: never a second fragment")
         self.assertFalse(b.wait_events(1.5, until=lambda ev: ev), "nothing else unsubscribed")
 
 

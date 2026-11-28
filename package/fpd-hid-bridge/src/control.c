@@ -903,9 +903,7 @@ static void ev_started(int cfd)
 	e = cJSON_CreateObject();
 	d = cJSON_CreateObject();
 	cJSON_AddStringToObject(e, "event", "bridge");
-	cJSON_AddTrueToObject(d, "started");
-	cJSON_AddStringToObject(d, "version", BRIDGE_VERSION);
-	cJSON_AddStringToObject(d, "profile", o.profile);
+	cJSON_AddTrueToObject(d, "started");   /* one report (60 bytes): f_hid holds one */
 	cJSON_AddItemToObject(e, "data", d);
 	s = cJSON_PrintUnformatted(e);
 	if (s)
