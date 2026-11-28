@@ -611,6 +611,7 @@ MODULE_PARM_DESC(bus_reset_ok_count, "Mode 1: 988 digital resets after which the
 #define DP_GUARD_LOSS_POLLS      2     /* consecutive unsynced polls before cutting the stream */
 #define DP_GUARD_RESYNC_POLLS    2     /* consecutive synced polls before restoring the stream */
 #define DP_GUARD_WEDGE_POLLS     2     /* consecutive out-of-tolerance polls before calling it a wedge */
+#define DP_GUARD_CURED_MAX       5     /* mode 1/2: DTG pulses that cured a wedge, per wedge_holdoff_s, before the hold-off applies to them too */
 #define DP_GUARD_MEAS_TRIES      3     /* attempts at an untorn read of a measured 15-bit counter */
 #define DP_GUARD_MEAS_SAMPLES    5     /* measurements that must all be wrong before a poll counts as bad */
 
@@ -676,6 +677,9 @@ struct hh983_data {
 	int guard_dtg_first;         /* first measurement of that run, for the plausibility check */
 	unsigned long guard_wedge_at;/* jiffies of the last wedge restore */
 	bool guard_wedge_armed;      /* guard_wedge_at holds a real timestamp */
+	int guard_nostream;          /* mode 1/2: DTG pulses in a row that read back 0 (DP source unplugged) */
+	int guard_cured;             /* mode 1/2: pulses that cured the wedge since guard_cured_at */
+	unsigned long guard_cured_at;/* mode 1/2: start of the window guard_cured counts in */
 	/* Mode 1 TDDI routing */
 	int tddi_port_used;          /* deserializer I2C port the touch route points at */
 	bool tddi_found;             /* the TDDI answered there */
@@ -1602,7 +1606,7 @@ static void hh983_des988_check_dtg(struct hh983_data *data)
 {
 	struct i2c_client *client = data->client;
 	int meas = -1, prog = -1;
-	int sts0;
+	int sts0, nostream;
 
 	if (!dtg_check)
 		return;
@@ -1638,6 +1642,7 @@ static void hh983_des988_check_dtg(struct hh983_data *data)
 	if (abs(meas - prog) <= dtg_tolerance) {
 		data->guard_dtg_count = 0;
 		data->guard_wedged = false;
+		data->guard_nostream = 0;   /* the source is back, and not wedged */
 		return;
 	}
 
@@ -1661,7 +1666,8 @@ static void hh983_des988_check_dtg(struct hh983_data *data)
 
 	data->guard_wedged = true;
 
-	/* A link that is genuinely broken would otherwise loop the DTG pulse. */
+	/* A link that is genuinely broken would otherwise loop the DTG pulse.
+	 * The hold-off is armed only by a pulse that did not help (below). */
 	if (data->guard_wedge_armed &&
 	    time_before(jiffies, data->guard_wedge_at +
 				 msecs_to_jiffies(wedge_holdoff_s * 1000)))
@@ -1678,9 +1684,13 @@ static void hh983_des988_check_dtg(struct hh983_data *data)
 		return;
 	}
 
-	dev_notice(&client->dev,
-		   "DTG guard (mode %d): DTG wedge without video loss (measured %d, programmed %d), pulsing DTG\n",
-		   data->mode, meas, prog);
+	/* With the source unplugged this repeats every few polls (below): log
+	 * the first one only. */
+	nostream = data->guard_nostream;
+	if (!nostream)
+		dev_notice(&client->dev,
+			   "DTG guard (mode %d): DTG wedge without video loss (measured %d, programmed %d), pulsing DTG\n",
+			   data->mode, meas, prog);
 
 	hh983_deser_ind_write(client, data->deser_addr, DES984_IND_PAGE_DTG,
 			      DES984_DTG_P0_CTL, DES984_DTG_HOLD_RESET);
@@ -1705,9 +1715,49 @@ static void hh983_des988_check_dtg(struct hh983_data *data)
 		(void)hh983_read_htotals(data, &meas, &prog, NULL);
 	}
 
+	/* The hold-off is for a pulse that did not help: a link that stays wedged
+	 * must not loop the pulse. Two outcomes are not that, and leave the next
+	 * wedge free to be pulsed at once (rig, 14.6", 2026-11-28, a DP source
+	 * hot-plugged with the Pi running):
+	 *
+	 * - The pulse reads back 0: no stream to measure. The DP source was
+	 *   unplugged and the "wedge" was the DTG running free (5551 against
+	 *   2028 at the unplug). The real wedge comes when the source is plugged
+	 *   back in (4504), and with the hold-off armed by the unplug it waited
+	 *   out the rest of the 30 s with the panel on its test pattern. Should
+	 *   the free-running value come back while the source is away, the pulse
+	 *   repeats; it is harmless on a link without video, and logged once.
+	 *
+	 * - The pulse cured it (the measured length is back in tolerance). The
+	 *   next wedge is a new event: the source unplugged and plugged again a
+	 *   few seconds later waited 10 s for the hold-off of the pulse that had
+	 *   cured the previous replug. A link that wedges again and again is
+	 *   still bounded: DP_GUARD_CURED_MAX cured pulses per hold-off window,
+	 *   then the hold-off applies. */
+	if (meas <= 0) {
+		data->guard_wedge_armed = false;
+		if (data->guard_nostream++ == 0)
+			dev_notice(&client->dev,
+				   "DTG guard (mode %d): after pulse measured 0 (no DP stream), programmed %d; pulsing quietly until the source is back\n",
+				   data->mode, prog);
+		return;
+	}
+	data->guard_nostream = 0;
+
+	if (abs(meas - prog) <= dtg_tolerance) {
+		if (!data->guard_cured ||
+		    time_after(jiffies, data->guard_cured_at +
+					msecs_to_jiffies(wedge_holdoff_s * 1000))) {
+			data->guard_cured = 0;
+			data->guard_cured_at = jiffies;
+		}
+		if (++data->guard_cured <= DP_GUARD_CURED_MAX)
+			data->guard_wedge_armed = false;
+	}
+
 	dev_notice(&client->dev,
-		   "DTG guard (mode %d): after pulse measured %d, programmed %d\n",
-		   data->mode, meas, prog);
+		   "DTG guard (mode %d): after pulse measured %d, programmed %d%s\n",
+		   data->mode, meas, prog, nostream ? " (DP source back)" : "");
 }
 
 /* Mode 2 poll: the wedge check and nothing else.  Mode 2 arms no interrupts and
