@@ -52,13 +52,32 @@ get_mode() {
 	esac
 }
 
+LAUNCHER=qt-demo-launcher.service
+
+# Stop the launcher for external mode and leave it inactive, not failed. Qt 5's linuxfb VT handler
+# catches SIGTERM and ends the process with _exit(1) (qfbvthandler.cpp, handleInt), so this stop
+# always ends with "Result: exit-code", status 1. Clear only that case, and only for a launcher
+# this stop took down from active: a launcher that had already failed (a crash, a start-limit hit)
+# keeps its failed state. SuccessExitStatus=1 in the unit would hide the launcher's own exit 1
+# (bad arguments) too.
+stop_launcher() {
+	was=$(systemctl show -p ActiveState --value "$LAUNCHER" 2>/dev/null)
+	systemctl stop "$LAUNCHER" 2>/dev/null
+	[ "$was" = active ] || return 0
+	if [ "$(systemctl show -p Result --value "$LAUNCHER" 2>/dev/null)" = exit-code ] &&
+		[ "$(systemctl show -p ExecMainStatus --value "$LAUNCHER" 2>/dev/null)" = 1 ]; then
+		systemctl reset-failed "$LAUNCHER" 2>/dev/null
+	fi
+	return 0
+}
+
 # The USB units come down first and up last: the profile follows the mode. For external the
 # launcher stops before the gadget takes the touch device; for pi it starts after.
 apply() {
 	# shellcheck disable=SC2086
 	systemctl stop fpd-hid-bridge.service fpd-usb-bridge.service 2>/dev/null
 	case "$1" in
-	external) systemctl stop qt-demo-launcher.service 2>/dev/null ;;
+	external) stop_launcher ;;
 	pi) systemctl start qt-demo-launcher.service ;;
 	esac
 	if usb_wanted; then

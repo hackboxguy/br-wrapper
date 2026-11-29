@@ -179,6 +179,9 @@ hidg) against fake display-hub and als-dimmer sockets. An `LD_PRELOAD` shim (`te
 records every path the bridge opens and every unix socket it connects to; every test fails if a
 `/dev/i2c*` path appears, or if ThreadSanitizer reports anything.
 
+`tests/test_mode.py` runs `src/fpd-bridge-mode.sh` against a fake `systemctl` (no build needed:
+`python3 -m unittest discover -s tests -p test_mode.py`); `run.sh` runs it too.
+
 ## PC side
 
 `share/fpd-hid-bridge/fpd-ctl` (Python 3, no dependencies) and `70-fpd-hid-bridge.rules`
