@@ -172,8 +172,11 @@ again.
 
 ## Tests
 
-`tests/run.sh` builds the bridge twice (normal, and with ThreadSanitizer) and runs
-`tests/test_control.py` against both binaries, on any Linux host: the bridge runs with
+`tests/run.sh` builds the bridge three times (normal, ThreadSanitizer, and AddressSanitizer +
+UndefinedBehaviorSanitizer) and runs every `tests/test_*.py` against each binary, on any Linux
+host. `tests/test_desc.py` builds the touch descriptor for 1-10 slots (`--test-touch`, no device
+needed) and checks that it parses and that its input report is exactly the report the bridge
+writes. `tests/test_control.py`: the bridge runs with
 `--no-touch --hidg-ctrl-fd=N` on one end of a `SOCK_SEQPACKET` socketpair (64-byte packets, like
 hidg) against fake display-hub and als-dimmer sockets. An `LD_PRELOAD` shim (`tests/openlog.c`)
 records every path the bridge opens and every unix socket it connects to; every test fails if a

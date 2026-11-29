@@ -269,13 +269,26 @@ static int out_max_y(const struct touch *t)
 
 /* ---- descriptor builder */
 
-struct desc { uint8_t b[512]; int n; };
+/*
+ * The touch descriptor is 8 + 67 * slots + 48 bytes with 2-byte ranges: 726 for 10 slots (the
+ * 12.3" himax), at most 856 with 4-byte ranges. It once had a 512-byte buffer: from 7 slots on,
+ * the builder wrote over its own length and on past the struct, and the host saw garbage items
+ * at byte 512, a short input report and -75 (EOVERFLOW) on every touch. d1 now refuses to write
+ * past the end, and a descriptor that did not fit is never printed.
+ */
+#define DESC_MAX 1024
+
+struct desc { int n, overflow; uint8_t b[DESC_MAX]; };
 
 static void d1(struct desc *d, uint8_t tag, int nbytes, uint32_t v)
 {
 	/* short item; nbytes 0,1,2,4 */
 	uint8_t sz = nbytes == 4 ? 3 : (uint8_t)nbytes;
 
+	if (d->n + 1 + nbytes > DESC_MAX) {
+		d->overflow = 1;
+		return;
+	}
 	d->b[d->n++] = (uint8_t)(tag | sz);
 	for (int i = 0; i < nbytes; i++)
 		d->b[d->n++] = (uint8_t)(v >> (8 * i));
@@ -308,6 +321,7 @@ static void build_touch_desc(const struct touch *t, struct desc *d)
 	int ph = o.swap_xy ? o.width_mm : o.height_mm;
 
 	d->n = 0;
+	d->overflow = 0;
 	d1(d, USAGE_PAGE, 1, 0x0D);          /* Digitizer */
 	d1(d, USAGE, 1, 0x04);               /* Touch Screen */
 	d1(d, COLLECTION, 1, 0x01);          /* Application */
@@ -374,6 +388,7 @@ static void build_touch_desc(const struct touch *t, struct desc *d)
 static void build_ctrl_desc(struct desc *d)
 {
 	d->n = 0;
+	d->overflow = 0;
 	d1(d, USAGE_PAGE, 2, 0xFF00);        /* vendor */
 	d1(d, USAGE, 1, 0x01);
 	d1(d, COLLECTION, 1, 0x01);
@@ -539,6 +554,8 @@ static void usage(const char *p)
 		"  --print-touch-desc      write the touch HID report descriptor to stdout\n"
 		"  --print-ctrl-desc       write the control HID report descriptor to stdout\n"
 		"  --print-touch-len       print the touch report length\n"
+		"  --test-touch=SLOTS,MAXX,MAXY   with --print-touch-desc/-len only: use these touch\n"
+		"                          limits instead of opening a device (host tests)\n"
 		"  --touch-name=NAME       input device name (default himax-touchscreen)\n"
 		"  --touch-dev=PATH        input device node (overrides --touch-name)\n"
 		"  --hidg-touch=PATH       (default /dev/hidg0)\n"
@@ -592,6 +609,7 @@ int main(int argc, char **argv)
 		{ "web-port", required_argument, 0, 23 },
 		{ "sysfs-params", required_argument, 0, 24 },
 		{ "udc-dir", required_argument, 0, 25 },
+		{ "test-touch", required_argument, 0, 26 },
 		{ "help", no_argument, 0, 'h' },
 		{ 0, 0, 0, 0 }
 	};
@@ -603,6 +621,7 @@ int main(int argc, char **argv)
 	unsigned long trdev = 0;
 	struct link_resets tresets = { .n = 0 };
 	uint8_t rep[1 + 6 * MAX_CONTACTS + 3];
+	const char *test_touch = NULL;
 
 	while ((c = getopt_long(argc, argv, "vh", lo, NULL)) != -1) {
 		switch (c) {
@@ -633,6 +652,7 @@ int main(int argc, char **argv)
 		case 23: o.web_port = atoi(optarg); break;
 		case 24: o.sysfs_params = optarg; break;
 		case 25: o.udc_dir = optarg; break;
+		case 26: test_touch = optarg; break;
 		case 'v': o.verbose = 1; break;
 		default: usage(argv[0]); return c == 'h' ? 0 : 2;
 		}
@@ -640,11 +660,28 @@ int main(int argc, char **argv)
 
 	if (print == P_CTRL) {
 		build_ctrl_desc(&d);
+		if (d.overflow)
+			return 1;
 		return fwrite(d.b, 1, d.n, stdout) == (size_t)d.n ? 0 : 1;
 	}
 	memset(&t, 0, sizeof(t));
 	t.fd = -1;
-	have_touch = !o.no_touch && touch_open(&t) == 0;
+	if (test_touch) {
+		if (print != P_TOUCH && print != P_LEN) {
+			fprintf(stderr, "--test-touch works only with --print-touch-desc/-len\n");
+			return 2;
+		}
+		if (sscanf(test_touch, "%d,%d,%d", &t.slots, &t.ax.max, &t.ay.max) != 3 ||
+		    t.ax.max < 1 || t.ay.max < 1) {
+			fprintf(stderr, "--test-touch=SLOTS,MAXX,MAXY\n");
+			return 2;
+		}
+		if (t.slots < 1 || t.slots > MAX_CONTACTS)   /* the clamp touch_open applies */
+			t.slots = t.slots < 1 ? 1 : MAX_CONTACTS;
+		have_touch = 1;
+	} else {
+		have_touch = !o.no_touch && touch_open(&t) == 0;
+	}
 	if (print == P_TOUCH || print == P_LEN) {
 		if (!have_touch)
 			return 1;
@@ -653,6 +690,10 @@ int main(int argc, char **argv)
 			return 0;
 		}
 		build_touch_desc(&t, &d);
+		if (d.overflow) {
+			LOG("touch: the report descriptor does not fit in %d bytes", DESC_MAX);
+			return 1;
+		}
 		return fwrite(d.b, 1, d.n, stdout) == (size_t)d.n ? 0 : 1;
 	}
 
