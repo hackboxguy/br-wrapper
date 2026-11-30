@@ -109,7 +109,52 @@ use this path.
 | **`bus_probe_count`**, **`bus_probe_timeout_count`**, **`bus_wedge_count`**, **`bus_reset_count`**, **`bus_reset_ok_count`** | | 1 | read-only counters (resets include forced ones) |
 | `ots_touch`, `ots_scl_high`, `ots_scl_low` | | 0 | the OTS board's HX8530 touch route and its I²C speed |
 | `ib_touch` | | 0 | mode 2 only: the 17" OLED-IB's HX8530 touch (988 I²C Port 1, phys 0x49 -> host 0x48) through target slot 2, leaving slot 0 to the RH850's 988 alias; also sets the 988 port to the `ots_scl_*` speed and arms REM_INTB |
+| **`diag_min_interval_s`** | **10** | all | the floor on `diag/timing` and `diag/timing_overrides` (below): a real read at most once per this many seconds, at least 2 |
 
 The update tools (`update-iocs.sh`, `update-fpga.sh`) set `poll_interval_ms=0`, `dtg_recover=0`,
 `wedge_recovery=0` around a write and restore them; the bus check lives inside the poll, so it stops
 with it. The read-only checks do not quiesce: the probe is one byte every 5 s beside them.
+
+## Bus-locked sequences and `diag/` (the Diagnostics tab's SerDes card)
+
+**Locked sequences.** Every indirect-page access (0x40-0x42) and every APB access (0x48-0x4E), on
+the 983 and on the deserializer, runs as one unit under the root I²C adapter's lock
+(`__i2c_transfer`, as the bus probe does). No other master on the Pi can select another page or APB
+address between our pointer write and our data access, and the bench tool can no longer split one
+of ours. The bytes on the wire are the same as before. The 983HH's RH850 is a separate master on
+the 983 and is not covered; it uses these registers only while the DIP script runs, with this
+driver unloaded. The bench tool's own sequences can still be split by the driver: do not run
+`fpdlink-tool.sh` while the page's Diagnostics tab is in use.
+
+**`diag_lock`.** Each poll iteration (every mode), each `diag/` read and the mode-0 shutdown cut
+hold one mutex, so a snapshot never lands inside a poll's guard pulse, DP kick or recovery.
+
+**`/sys/bus/i2c/devices/1-0018/diag/timing`** (0444) - one snapshot as `key=value` lines, read
+on request only (display-hub `serdes.get_timing`), never by the poll:
+
+| Keys | What | Registers |
+| --- | --- | --- |
+| `t_ms` | age of the snapshot (the floor returns the cached one) | |
+| `mode`, `deser` | `config_mode`; `988`, `984` or `none` (does not answer, or the mode-1 poll has it as unreachable) | |
+| `ser_sts`, `ser_rx_lock`, `ser_link_det` | 983 general status | 0x0C |
+| `vp0_sts`, `vp0_synced` | VP0 synced to the input | VP page 0x30 |
+| `prog_h_active` ... `prog_v_fp` | VP0 timing as programmed by the init script (not a measurement) | VP page 0x10-0x1F |
+| `dp_phy_status` | the trained DP link: per-lane clock recovered (bits 7:4) and equalization done (bits 19:16). There is no link rate: the DPCD mirror at APB 0x400-0x440 does not hold it on the CS2.0 983 (0x400 and 0x404 both read 0x377, 0x43C / 0x440 read 0, with 4 lanes up) | APB 0x208 |
+| `msa_*` | what the source announces: H/V active, sync polarity and width, start, total; MISC0/1; Mvid/Nvid; VBID. `msa_h_sync_pol` / `msa_v_sync_pol` are the raw MSA bit: **1 = active low** (DisplayPort standard), not "1 = active high" as the datasheet words 0x518. Measured with a negative-sync source through an HDMI-to-DP adapter on 2026-11-30 (.19: NUC flags NHSYNC/NVSYNC, read 1 / 1); to be re-checked once with a direct-DP source | APB 0x500-0x538 |
+| `des_sts0`, `des_fpd4_lock`, `des_sts1`, `des_lock`, `des_pll_lock`, `des_sig_det` | deserializer lock (no `des_sig_det` on a 984). `des_sig_det` reads 0 on the 12.3" 988 with a working picture: raw only, not a video indicator. Both registers have latched bits that clear on read (0x53 bits 4 and 7, 0x54 bit 2); the poll already reads 0x53 every second and nothing uses those bits | 0x53, 0x54 |
+| `dtg_ctl`, `dtg_source` | DTG timing source select | DTG page 0x20 |
+| `meas_h_total` ... `meas_v_start`, `meas_h_sync`, `meas_v_sync` | what the deserializer's DTG measures, tear-checked | DTG page 0x40-0x4F |
+| `meas_torn` | tear retries in this snapshot | |
+| `xfers_local`, `xfers_remote`, `err` | transfers made (983 / back channel) and the first I²C error | |
+
+A value whose read failed is left out. No clear-on-read register that anything uses is touched (not SINK_0_INT_CAUSE, not
+the CRC counters, not 0x45). Cost of a real read: 130 transfers to the 983 and 71 over the back
+channel (9 more per torn retry; none when the deserializer does not answer).
+
+**`diag/timing_overrides`** (0444, 988 only, same floor, separate cache): the DTG timing fields
+`dtg_*` with `dtg_*_override` (DTG page 0x21-0x30; each holds the detected value or, with its
+enable bit, the override). 48 back-channel transfers. On a 984 or with no deserializer:
+`supported=0`.
+
+Both answer `-EAGAIN` before the first poll after probe and while a mode-1 recovery settles,
+and `-EBUSY` when a poll iteration holds `diag_lock` for more than 3 s.

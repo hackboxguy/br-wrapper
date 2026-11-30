@@ -35,6 +35,8 @@
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
 #include <linux/timekeeping.h>
+#include <linux/mutex.h>
+#include <linux/sysfs.h>
 
 /* Configuration mode: 0=983+984, 1=983+988, 2=983+988 video only */
 static int config_mode = 0;
@@ -492,6 +494,16 @@ MODULE_PARM_DESC(link_lost_poll_s, "Mode 1: poll interval in seconds while the 9
  * again, probe, and a look at whether the panel FPGA still sees video.  Bounded like the re-train: backoff 1/2/5/10/30/60 s, at most
  * bus_reset_max resets per wedge.  The check lives inside the poll, so the
  * update tools' poll_interval_ms=0 stops it too. */
+/* diag/timing and diag/timing_overrides (the page's Diagnostics tab, through
+ * display-hub serdes.get_timing): a real read at most once per this many
+ * seconds; inside it the cached snapshot is returned with its age.  Each
+ * snapshot is ~70 transactions over the FPD-Link back channel (overrides: 48
+ * more), and back-channel bursts after a re-init have cost link losses, so
+ * the floor is load-bearing.  Values below 2 are taken as 2. */
+static int diag_min_interval_s = 10;
+module_param(diag_min_interval_s, int, 0644);
+MODULE_PARM_DESC(diag_min_interval_s, "Minimum seconds between real diag/timing reads (default 10, at least 2)");
+
 static int bus_recover = 1;
 module_param(bus_recover, int, 0644);
 MODULE_PARM_DESC(bus_recover, "Mode 1: 1 = watch the 988 port-0 I2C bus through the FPGA and digital-reset the 988 when it wedges (default); 0 = off");
@@ -723,6 +735,17 @@ struct hh983_data {
 	int bus_resets;              /* resets in the current wedge */
 	bool bus_gave_up;            /* bus_reset_max reached in this wedge */
 	unsigned long bus_next_at;   /* jiffies: earliest next reset */
+	/* diag/ attributes (see hh983_diag_*) */
+	struct mutex diag_lock;      /* one poll iteration, one snapshot, shutdown: never two at once */
+	void (*poll_fn)(struct work_struct *work);  /* the mode's poll, run under diag_lock */
+	unsigned int polls;          /* poll iterations since probe */
+	bool diag_group;             /* the diag attribute group was created */
+	struct hh983_snap {
+		char *buf;           /* PAGE_SIZE: the snapshot's key=value lines, without t_ms */
+		int len;
+		unsigned long at;    /* jiffies of the real read */
+		bool valid;
+	} snap_timing, snap_overrides;
 };
 
 static int hh983_write_reg(struct i2c_client *client, u8 reg, u8 value)
@@ -801,6 +824,75 @@ static int hh983_read_deser_reg(struct i2c_client *client, u8 deser_addr, u8 reg
 	return val_buf;
 }
 
+/* Multi-step register sequences (indirect page, APB) as one unit on the bus.
+ *
+ * The 983's and the deserializer's indirect-access and APB pointer registers
+ * (0x40-0x42, 0x48-0x4E) are shared state in the chip: a sequence is a pointer
+ * write or two followed by the data access.  Each step used to be its own
+ * i2c_smbus_* / i2c_transfer call, so another master on the Pi (the bench
+ * tool, disptool, display-hub, a second reader in this driver) could select a
+ * different page between our steps and we would read or write the wrong
+ * register.  Each sequence now runs under the root adapter's lock with
+ * __i2c_transfer, as hh983_bus_probe() does: no Pi-side master can step in
+ * between.  (The 983HH's own RH850 is a separate master on the 983 and is not
+ * covered; it only touches these registers while the DIP script runs, when
+ * this driver is unloaded.)
+ *
+ * Wire traffic is unchanged: a byte write is one 2-byte message, a byte read
+ * is a 1-byte write plus a 1-byte read with a repeated start, exactly what
+ * the SMBus emulation sent before.
+ *
+ * The __hh983_* helpers below expect the caller to hold the lock.
+ */
+static void hh983_seq_lock(struct i2c_client *client)
+{
+	i2c_lock_bus(client->adapter, I2C_LOCK_ROOT_ADAPTER);
+}
+
+static void hh983_seq_unlock(struct i2c_client *client)
+{
+	i2c_unlock_bus(client->adapter, I2C_LOCK_ROOT_ADAPTER);
+}
+
+static int __hh983_wr(struct i2c_client *client, u8 addr, u8 reg, u8 value)
+{
+	u8 buf[2] = { reg, value };
+	struct i2c_msg msg = { .addr = addr, .flags = 0, .len = 2, .buf = buf };
+	int ret = __i2c_transfer(client->adapter, &msg, 1);
+
+	if (ret != 1) {
+		ret = ret < 0 ? ret : -EIO;
+		if (addr == client->addr)
+			dev_err(&client->dev, "Failed to write reg 0x%02X: %d\n", reg, ret);
+		else
+			dev_err(&client->dev, "Failed to write DES[0x%02X] reg 0x%02X: %d\n",
+				addr, reg, ret);
+		return ret;
+	}
+	return 0;
+}
+
+static int __hh983_rd(struct i2c_client *client, u8 addr, u8 reg)
+{
+	u8 val = 0;
+	struct i2c_msg msgs[2] = {
+		{ .addr = addr, .flags = 0, .len = 1, .buf = &reg },
+		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
+	};
+	int ret = __i2c_transfer(client->adapter, msgs, 2);
+
+	if (ret != 2) {
+		ret = ret < 0 ? ret : -EIO;
+		if (addr == client->addr)
+			dev_err(&client->dev, "Failed to read reg 0x%02X: %d\n", reg, ret);
+		else
+			dev_err(&client->dev, "Failed to read DES[0x%02X] reg 0x%02X: %d\n",
+				addr, reg, ret);
+		return ret;
+	}
+	return val;
+}
+
 /* Write to 983 APB register (indirect access to DP RX block) */
 static int hh983_apb_write(struct i2c_client *client, u16 apb_addr, u8 data)
 {
@@ -816,44 +908,60 @@ static int hh983_apb_write(struct i2c_client *client, u16 apb_addr, u8 data)
 		APB_ENABLE, apb_addr & 0xFF, (apb_addr >> 8) & 0xFF,
 		data, 0x00, 0x00, 0x00,
 	};
-	int i, ret;
+	int i, ret = 0;
 
-	for (i = 0; i < ARRAY_SIZE(seq_reg); i++) {
-		ret = hh983_write_reg(client, seq_reg[i], seq_val[i]);
-		if (ret < 0)
-			return ret;
-	}
+	hh983_seq_lock(client);
+	for (i = 0; i < ARRAY_SIZE(seq_reg) && ret == 0; i++)
+		ret = __hh983_wr(client, client->addr, seq_reg[i], seq_val[i]);
+	hh983_seq_unlock(client);
+	if (ret < 0)
+		return ret;
 
 	dev_dbg(&client->dev, "APB 0x%03X <- 0x%02X\n", apb_addr, data);
 	return 0;
 }
 
-/* Read byte 0 (bits 7:0) from 983 APB register.
+/* Read the low n bytes (1-4) of a 983 APB register into out[], LSB first.
  * Procedure per datasheet Table 7-119:
  *   1. Set APB_ADR0/ADR1 with target address
  *   2. Write APB_CTL with APB_ENABLE | APB_READ to start the read
  *   3. APB_READ bit (W1S) self-clears when read completes
- *   4. Read result from APB_DATA0
+ *   4. Read result from APB_DATA0 (and up)
+ * 3 + n transactions, one bus-locked unit.
  */
+static int hh983_apb_read_n(struct i2c_client *client, u16 apb_addr, u8 *out, int n)
+{
+	int i, ret;
+
+	hh983_seq_lock(client);
+	ret = __hh983_wr(client, client->addr, SER_APB_ADR0, apb_addr & 0xFF);
+	if (ret == 0)
+		ret = __hh983_wr(client, client->addr, SER_APB_ADR1, (apb_addr >> 8) & 0xFF);
+	if (ret == 0)
+		ret = __hh983_wr(client, client->addr, SER_APB_CTL, APB_ENABLE | APB_READ);
+	if (ret == 0) {
+		/* APB_READ self-clears when the internal read completes;
+		 * allow time for the APB transaction to finish. */
+		usleep_range(100, 200);
+		for (i = 0; i < n; i++) {
+			ret = __hh983_rd(client, client->addr, SER_APB_DATA0 + i);
+			if (ret < 0)
+				break;
+			out[i] = ret;
+			ret = 0;
+		}
+	}
+	hh983_seq_unlock(client);
+	return ret;
+}
+
+/* Read byte 0 (bits 7:0) from 983 APB register. */
 static int hh983_apb_read(struct i2c_client *client, u16 apb_addr)
 {
-	int ret;
+	u8 v;
+	int ret = hh983_apb_read_n(client, apb_addr, &v, 1);
 
-	ret = hh983_write_reg(client, SER_APB_ADR0, apb_addr & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_reg(client, SER_APB_ADR1, (apb_addr >> 8) & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_reg(client, SER_APB_CTL, APB_ENABLE | APB_READ);
-	if (ret < 0)
-		return ret;
-	/* APB_READ self-clears when the internal read completes;
-	 * allow time for the APB transaction to finish.
-	 */
-	usleep_range(100, 200);
-
-	return hh983_read_reg(client, SER_APB_DATA0);
+	return ret < 0 ? ret : v;
 }
 
 /* Read the 983's revision and decide whether the mode-1 poll watches DP sink
@@ -866,17 +974,20 @@ static void hh983_detect_silicon(struct hh983_data *data)
 	int id3 = -EIO, rev;
 	int ret;
 
-	ret = hh983_write_reg(client, SER_APB_ADR0, APB_EFUSE_UNIQUE_ID_3 & 0xFF);
+	hh983_seq_lock(client);
+	ret = __hh983_wr(client, client->addr, SER_APB_ADR0, APB_EFUSE_UNIQUE_ID_3 & 0xFF);
 	if (ret == 0)
-		ret = hh983_write_reg(client, SER_APB_ADR1, (APB_EFUSE_UNIQUE_ID_3 >> 8) & 0xFF);
+		ret = __hh983_wr(client, client->addr, SER_APB_ADR1,
+				 (APB_EFUSE_UNIQUE_ID_3 >> 8) & 0xFF);
 	if (ret == 0)
-		ret = hh983_write_reg(client, SER_APB_CTL,
-				      APB_SELECT_EFUSE | APB_ENABLE | APB_READ);
+		ret = __hh983_wr(client, client->addr, SER_APB_CTL,
+				 APB_SELECT_EFUSE | APB_ENABLE | APB_READ);
 	if (ret == 0) {
 		usleep_range(100, 200);
-		id3 = hh983_read_reg(client, SER_APB_DATA0);
+		id3 = __hh983_rd(client, client->addr, SER_APB_DATA0);
 	}
-	hh983_write_reg(client, SER_APB_CTL, APB_ENABLE);
+	__hh983_wr(client, client->addr, SER_APB_CTL, APB_ENABLE);
+	hh983_seq_unlock(client);
 	rev = hh983_read_reg(client, SER_MASK_ID_REV);
 
 	ser_unique_id3 = id3 < 0 ? -1 : id3;
@@ -937,34 +1048,33 @@ static void hh983_check_link_status(struct hh983_data *data)
 	}
 }
 
-/* Read a 983 indirect-page register (page select in IND_ACC_CTL[5:2], read strobe bit 0). */
-static int hh983_ind_read(struct i2c_client *client, u8 page, u8 offset)
+/* Read an indirect-page register of the 983 (addr = client->addr) or of the
+ * deserializer (page select in IND_ACC_CTL[5:2], read strobe bit 0).  Three
+ * transactions, one bus-locked unit. */
+static int hh983_ind_read_at(struct i2c_client *client, u8 addr, u8 page, u8 offset)
 {
 	int ret;
 
-	ret = hh983_write_reg(client, SER_IND_ACC_CTL, (u8)((page << 2) | 0x01));
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_reg(client, SER_IND_ACC_ADDR, offset);
-	if (ret < 0)
-		return ret;
-	return hh983_read_reg(client, SER_IND_ACC_DATA);
+	hh983_seq_lock(client);
+	ret = __hh983_wr(client, addr, SER_IND_ACC_CTL, (u8)((page << 2) | 0x01));
+	if (ret == 0)
+		ret = __hh983_wr(client, addr, SER_IND_ACC_ADDR, offset);
+	if (ret == 0)
+		ret = __hh983_rd(client, addr, SER_IND_ACC_DATA);
+	hh983_seq_unlock(client);
+	return ret;
+}
+
+static int hh983_ind_read(struct i2c_client *client, u8 page, u8 offset)
+{
+	return hh983_ind_read_at(client, client->addr, page, offset);
 }
 
 /* Read a deserializer indirect-page register (through 983 I2C passthrough). */
 static int hh983_deser_ind_read(struct i2c_client *client, u8 deser_addr,
 				u8 page, u8 offset)
 {
-	int ret;
-
-	ret = hh983_write_deser_reg(client, deser_addr, SER_IND_ACC_CTL,
-				    (u8)((page << 2) | 0x01));
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_IND_ACC_ADDR, offset);
-	if (ret < 0)
-		return ret;
-	return hh983_read_deser_reg(client, deser_addr, SER_IND_ACC_DATA);
+	return hh983_ind_read_at(client, deser_addr, page, offset);
 }
 
 /* Read the low byte of a deserializer APB register (DP TX block). */
@@ -972,20 +1082,20 @@ static int hh983_deser_apb_read8(struct i2c_client *client, u8 deser_addr, u16 a
 {
 	int ret;
 
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_CTL, APB_ENABLE);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_ADR0, apb_addr & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_ADR1, (apb_addr >> 8) & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_CTL, APB_ENABLE | APB_READ);
-	if (ret < 0)
-		return ret;
-	usleep_range(500, 1000);
-	return hh983_read_deser_reg(client, deser_addr, SER_APB_DATA0);
+	hh983_seq_lock(client);
+	ret = __hh983_wr(client, deser_addr, SER_APB_CTL, APB_ENABLE);
+	if (ret == 0)
+		ret = __hh983_wr(client, deser_addr, SER_APB_ADR0, apb_addr & 0xFF);
+	if (ret == 0)
+		ret = __hh983_wr(client, deser_addr, SER_APB_ADR1, (apb_addr >> 8) & 0xFF);
+	if (ret == 0)
+		ret = __hh983_wr(client, deser_addr, SER_APB_CTL, APB_ENABLE | APB_READ);
+	if (ret == 0) {
+		usleep_range(500, 1000);
+		ret = __hh983_rd(client, deser_addr, SER_APB_DATA0);
+	}
+	hh983_seq_unlock(client);
+	return ret;
 }
 
 /* Write a deserializer indirect-page register (through 983 I2C passthrough). */
@@ -994,41 +1104,36 @@ static int hh983_deser_ind_write(struct i2c_client *client, u8 deser_addr,
 {
 	int ret;
 
-	ret = hh983_write_deser_reg(client, deser_addr, SER_IND_ACC_CTL, (u8)(page << 2));
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_IND_ACC_ADDR, offset);
-	if (ret < 0)
-		return ret;
-	return hh983_write_deser_reg(client, deser_addr, SER_IND_ACC_DATA, value);
+	hh983_seq_lock(client);
+	ret = __hh983_wr(client, deser_addr, SER_IND_ACC_CTL, (u8)(page << 2));
+	if (ret == 0)
+		ret = __hh983_wr(client, deser_addr, SER_IND_ACC_ADDR, offset);
+	if (ret == 0)
+		ret = __hh983_wr(client, deser_addr, SER_IND_ACC_DATA, value);
+	hh983_seq_unlock(client);
+	return ret;
 }
 
 /* Write a 32-bit deserializer APB register (DP TX block). */
 static int hh983_deser_apb_write32(struct i2c_client *client, u8 deser_addr,
 				   u16 apb_addr, u32 value)
 {
-	int ret;
+	const u8 seq_reg[] = {
+		SER_APB_CTL, SER_APB_ADR0, SER_APB_ADR1,
+		SER_APB_DATA0, SER_APB_DATA0 + 1, SER_APB_DATA0 + 2, SER_APB_DATA0 + 3,
+	};
+	const u8 seq_val[] = {
+		APB_ENABLE, apb_addr & 0xFF, (apb_addr >> 8) & 0xFF,
+		value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, (value >> 24) & 0xFF,
+	};
+	int i, ret = 0;
 
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_CTL, APB_ENABLE);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_ADR0, apb_addr & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_ADR1, (apb_addr >> 8) & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_DATA0, value & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_DATA0 + 1, (value >> 8) & 0xFF);
-	if (ret < 0)
-		return ret;
-	ret = hh983_write_deser_reg(client, deser_addr, SER_APB_DATA0 + 2, (value >> 16) & 0xFF);
-	if (ret < 0)
-		return ret;
 	/* The write is issued when the last data byte is written */
-	return hh983_write_deser_reg(client, deser_addr, SER_APB_DATA0 + 3, (value >> 24) & 0xFF);
+	hh983_seq_lock(client);
+	for (i = 0; i < ARRAY_SIZE(seq_reg) && ret == 0; i++)
+		ret = __hh983_wr(client, deser_addr, seq_reg[i], seq_val[i]);
+	hh983_seq_unlock(client);
+	return ret;
 }
 
 /* Mode 0 DP guard: stop feeding the panel while the 983 has no input video. */
@@ -3097,6 +3202,368 @@ static int hh983_init_mode_988_video(struct hh983_data *data)
 }
 
 /* Kernel 6.3+ changed I2C probe signature - handle both versions */
+/* ---- diag/: the video timing snapshot (display-hub serdes.get_timing) ----------
+ *
+ * Read on request only, never from the poll: a sysfs read takes diag_lock (so
+ * it never overlaps a poll iteration, a guard pulse or a recovery), and each
+ * indirect/APB sequence in it is bus-locked (hh983_seq_lock).  Floor:
+ * diag_min_interval_s.  Refused with -EAGAIN until the first poll after probe
+ * has run and while a mode-1 recovery is settling (recovery_cooldown), and
+ * with -EBUSY when a poll iteration holds the lock for more than 3 s.
+ *
+ * Nothing clear-on-read is touched: not the 983's SINK_0_INT_CAUSE (the poll
+ * consumes it), not the deserializer's CRC counters or status 0x45.
+ *
+ * Transactions per real `timing` read (one I2C transfer each):
+ *   983, local:   GENERAL_STS 1, VP0 status 3, VP0 programmed timing 16 x 3,
+ *                 PHY status 1 APB read (3 + 3 data), source's MSA 15 APB
+ *                 reads (45 + 27 data) = 130
+ *   deserializer, over the back channel: status 2, DTG source 3, measured
+ *                 totals/active/start 6 x 9 (+9 per torn retry), sync widths
+ *                 2 x 6 = 71 (none when the deserializer does not answer)
+ * `timing_overrides` (988 only): 16 indirect reads = 48 over the back channel.
+ * The counts of the read are in the output (xfers_local, xfers_remote).
+ */
+#define SER_VP0_TIMING_FIRST     0x10  /* VP page: H active ... V front porch, 8 x 16-bit LE */
+#define APB_MSA_FIRST            0x500 /* the source's main stream attributes, 0x500-0x538 */
+#define DES_DTG_OVR_FIRST        0x21  /* DTG page: timing fields, detected or overridden */
+
+struct hh983_diag_ctx {
+	struct hh983_data *data;
+	char *buf;
+	int len;
+	int err;            /* first I2C error, 0 if none */
+	int local, remote;  /* transfers made */
+	int torn;           /* tear retries of the measured counters */
+	bool remote_dead;   /* a back-channel read failed: no more of them */
+};
+
+static __printf(2, 3) void hh983_diag_put(struct hh983_diag_ctx *c, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	c->len += vscnprintf(c->buf + c->len, PAGE_SIZE - c->len, fmt, args);
+	va_end(args);
+}
+
+static void hh983_diag_err(struct hh983_diag_ctx *c, int ret)
+{
+	if (ret < 0 && c->err == 0)
+		c->err = ret;
+}
+
+/* 983 indirect read, counted; <0 on error (recorded). */
+static int hh983_diag_ser_ind(struct hh983_diag_ctx *c, u8 page, u8 off)
+{
+	int v = hh983_ind_read(c->data->client, page, off);
+
+	c->local += 3;
+	hh983_diag_err(c, v);
+	return v;
+}
+
+/* Deserializer indirect read, counted; stops all back-channel reads after a
+ * failure, since each one would then block the back channel again. */
+static int hh983_diag_des_ind(struct hh983_diag_ctx *c, u8 page, u8 off)
+{
+	int v;
+
+	if (c->remote_dead)
+		return -EIO;
+	v = hh983_deser_ind_read(c->data->client, c->data->deser_addr, page, off);
+	c->remote += 3;
+	if (v < 0) {
+		hh983_diag_err(c, v);
+		c->remote_dead = true;
+	}
+	return v;
+}
+
+/* A 983 APB register's low n bytes as one value, counted; <0 on error. */
+static long hh983_diag_apb(struct hh983_diag_ctx *c, u16 addr, int n)
+{
+	u8 b[4] = { 0 };
+	int ret = hh983_apb_read_n(c->data->client, addr, b, n);
+
+	c->local += 3 + n;
+	if (ret < 0) {
+		hh983_diag_err(c, ret);
+		return ret;
+	}
+	return b[0] | (b[1] << 8) | (b[2] << 16) | ((u32)b[3] << 24);
+}
+
+static void hh983_diag_apb_put(struct hh983_diag_ctx *c, const char *key, u16 addr, int n)
+{
+	long v = hh983_diag_apb(c, addr, n);
+
+	if (v >= 0)
+		hh983_diag_put(c, "%s=%ld\n", key, v);
+}
+
+/* A measured 15-bit DTG counter, tear-checked as hh983_read_meas15() does
+ * (high byte, low byte, high byte again; up to DP_GUARD_MEAS_TRIES times). */
+static int hh983_diag_meas15(struct hh983_diag_ctx *c, u8 hi_off, u8 lo_off)
+{
+	int attempt, hi = 0, lo = 0, hi2;
+
+	for (attempt = 0; attempt < DP_GUARD_MEAS_TRIES; attempt++) {
+		if (attempt)
+			c->torn++;
+		hi = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, hi_off);
+		lo = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, lo_off);
+		hi2 = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, hi_off);
+		if (hi < 0 || lo < 0 || hi2 < 0)
+			return -EIO;
+		if ((hi & 0x7F) == (hi2 & 0x7F))
+			break;
+	}
+	return ((hi & 0x7F) << 8) | lo;
+}
+
+static void hh983_diag_meas_put(struct hh983_diag_ctx *c, const char *key, u8 hi_off)
+{
+	int v = hh983_diag_meas15(c, hi_off, hi_off + 1);
+
+	if (v >= 0)
+		hh983_diag_put(c, "%s=%d\n", key, v);
+}
+
+/* deser=: 988 in modes 1 and 2, 984 in mode 0, none when it does not answer. */
+static const char *hh983_diag_deser(struct hh983_data *data)
+{
+	if (data->mode == 1 && data->fpd_unreachable)
+		return NULL;    /* the poll already knows: do not block the back channel */
+	return data->mode == 0 ? "984" : "988";
+}
+
+static void hh983_diag_timing(struct hh983_diag_ctx *c)
+{
+	static const char * const vp_keys[] = {
+		"prog_h_active", "prog_h_bp", "prog_h_sync", "prog_h_total",
+		"prog_v_active", "prog_v_bp", "prog_v_sync", "prog_v_fp",
+	};
+	static const struct { const char *key; u16 off; u8 n; } msa[] = {
+		{ "msa_h_active", 0x00, 2 }, { "msa_h_sync_pol", 0x04, 1 },
+		{ "msa_h_sync", 0x08, 2 },   { "msa_h_start", 0x0C, 2 },
+		{ "msa_h_total", 0x10, 2 },  { "msa_v_active", 0x14, 2 },
+		{ "msa_v_sync_pol", 0x18, 1 }, { "msa_v_sync", 0x1C, 2 },
+		{ "msa_v_start", 0x20, 2 },  { "msa_v_total", 0x24, 2 },
+		{ "msa_misc0", 0x28, 1 },    { "msa_misc1", 0x2C, 1 },
+		{ "msa_mvid", 0x30, 3 },     { "msa_nvid", 0x34, 3 },
+		{ "msa_vbid", 0x38, 1 },
+	};
+	static const struct { const char *key; u8 hi; } meas[] = {
+		{ "meas_h_total", 0x40 }, { "meas_v_total", 0x42 },
+		{ "meas_h_active", 0x44 }, { "meas_v_active", 0x46 },
+		{ "meas_h_start", 0x48 }, { "meas_v_start", 0x4A },
+	};
+	struct hh983_data *data = c->data;
+	struct i2c_client *client = data->client;
+	const char *deser = hh983_diag_deser(data);
+	int i, v, lo, hi;
+
+	hh983_diag_put(c, "mode=%d\n", data->mode);
+
+	/* -- 983: DP receiver and video processor -- */
+	v = hh983_read_reg(client, SER_GENERAL_STS);
+	c->local++;
+	hh983_diag_err(c, v);
+	if (v >= 0)
+		hh983_diag_put(c, "ser_sts=%d\nser_rx_lock=%d\nser_link_det=%d\n",
+			       v, !!(v & 0x40), !!(v & 0x01));
+	v = hh983_diag_ser_ind(c, SER_IND_PAGE_VP, SER_VP0_STS);
+	if (v >= 0)
+		hh983_diag_put(c, "vp0_sts=%d\nvp0_synced=%d\n", v, v & 0x01);
+	for (i = 0; i < ARRAY_SIZE(vp_keys); i++) {
+		lo = hh983_diag_ser_ind(c, SER_IND_PAGE_VP, SER_VP0_TIMING_FIRST + 2 * i);
+		hi = hh983_diag_ser_ind(c, SER_IND_PAGE_VP, SER_VP0_TIMING_FIRST + 2 * i + 1);
+		if (lo >= 0 && hi >= 0)
+			hh983_diag_put(c, "%s=%d\n", vp_keys[i], (hi << 8) | lo);
+	}
+	/* The trained link: the receiver PHY's per-lane status (clock recovered
+	 * bits 7:4, equalization done bits 19:16; lane 0 lowest). The DPCD
+	 * mirror at 0x400-0x440 (rate code, lane count, lane status) does not
+	 * hold those values on the CS2.0 983: on .19 (2026-11-30) 0x400 and
+	 * 0x404 both read 0x377 and 0x43C / 0x440 read 0 with 4 lanes up. No
+	 * other register gives the link rate, so the snapshot has none. */
+	hh983_diag_apb_put(c, "dp_phy_status", APB_PHY_STATUS, 3);
+	for (i = 0; i < ARRAY_SIZE(msa); i++)
+		hh983_diag_apb_put(c, msa[i].key, APB_MSA_FIRST + msa[i].off, msa[i].n);
+
+	/* -- deserializer, over the back channel -- */
+	if (deser) {
+		int s0, s1;
+
+		s0 = hh983_read_deser_reg(client, data->deser_addr, DES988_GP_STATUS_0);
+		c->remote++;
+		if (s0 < 0) {
+			hh983_diag_err(c, s0);
+			deser = NULL;
+		} else {
+			s1 = hh983_read_deser_reg(client, data->deser_addr, DES988_GP_STATUS_1);
+			c->remote++;
+			hh983_diag_err(c, s1);
+			/* Both have latched bits that clear on read (0x53 bits 4 and 7,
+			 * 0x54 bit 2). The poll reads 0x53 every second already and no
+			 * one in this driver uses those bits; they are not reported. */
+			hh983_diag_put(c, "des_sts0=%d\ndes_fpd4_lock=%d\n", s0, s0 & 0x01);
+			if (s1 >= 0) {
+				hh983_diag_put(c, "des_sts1=%d\ndes_lock=%d\ndes_pll_lock=%d\n",
+					       s1, s1 & 0x01, !!(s1 & 0x40));
+				/* bit 1 "valid FPD-Link frame": reads 0 on the 12.3"
+				 * 988 with a working picture (0xC1/0xC5), so it is
+				 * exported raw and not taken as "video" */
+				if (data->mode != 0)     /* reserved on the 984 */
+					hh983_diag_put(c, "des_sig_det=%d\n", !!(s1 & 0x02));
+			}
+		}
+	}
+	hh983_diag_put(c, "deser=%s\n", deser ? deser : "none");
+	if (deser) {
+		v = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, DES984_DTG_CTL);
+		if (v >= 0)
+			hh983_diag_put(c, "dtg_ctl=%d\ndtg_source=%d\n", v, v & 0x03);
+		for (i = 0; i < ARRAY_SIZE(meas); i++)
+			hh983_diag_meas_put(c, meas[i].key, meas[i].hi);
+		/* sync widths: the tool's 13-bit read (high bits masked 0x3F) */
+		for (i = 0; i < 2; i++) {
+			hi = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, 0x4C + 2 * i);
+			lo = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, 0x4D + 2 * i);
+			if (hi >= 0 && lo >= 0)
+				hh983_diag_put(c, "%s=%d\n", i ? "meas_v_sync" : "meas_h_sync",
+					       ((hi & 0x3F) << 8) | lo);
+		}
+		hh983_diag_put(c, "meas_torn=%d\n", c->torn);
+	}
+}
+
+/* The 988's DTG timing fields: each the detected value, or the override when
+ * its enable bit is set (bit 7; bit 6 for the two sync widths). */
+static void hh983_diag_overrides(struct hh983_diag_ctx *c)
+{
+	static const struct { const char *key; u8 off; u8 en; } f[] = {
+		{ "dtg_h_total", 0x21, 7 }, { "dtg_v_total", 0x23, 7 },
+		{ "dtg_h_active", 0x25, 7 }, { "dtg_v_active", 0x27, 7 },
+		{ "dtg_h_start", 0x29, 7 }, { "dtg_v_start", 0x2B, 7 },
+		{ "dtg_v_sync", 0x2D, 6 }, { "dtg_h_sync", 0x2F, 6 },
+	};
+	const char *deser = hh983_diag_deser(c->data);
+	int i, hi, lo;
+
+	hh983_diag_put(c, "mode=%d\n", c->data->mode);
+	if (!deser || c->data->mode == 0) {
+		/* no deserializer, or a 984 (no override registers) */
+		hh983_diag_put(c, "deser=%s\nsupported=0\n", deser ? deser : "none");
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(f); i++) {
+		hi = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, f[i].off);
+		lo = hh983_diag_des_ind(c, DES984_IND_PAGE_DTG, f[i].off + 1);
+		if (hi < 0 || lo < 0)
+			break;
+		hh983_diag_put(c, "%s=%d\n%s_override=%d\n", f[i].key,
+			       ((hi & ((1 << f[i].en) - 1)) << 8) | lo, f[i].key, (hi >> f[i].en) & 1);
+	}
+	hh983_diag_put(c, "deser=%s\nsupported=1\n", c->remote_dead ? "none" : deser);
+}
+
+/* Has the driver settled since probe / the last recovery? */
+static bool hh983_diag_steady(struct hh983_data *data)
+{
+	bool polling = poll_interval_ms > 0 &&
+		(data->mode == 1 || (data->mode == 0 && dp_guard) || (data->mode == 2 && dtg_check));
+
+	if (!data->initialized)
+		return false;
+	if (polling && data->polls == 0)
+		return false;
+	return !(data->mode == 1 && data->recovery_cooldown > 0);
+}
+
+static ssize_t hh983_diag_show(struct hh983_data *data, char *out, struct hh983_snap *snap,
+			       void (*fill)(struct hh983_diag_ctx *))
+{
+	struct device *dev = &data->client->dev;
+	unsigned long floor = max(diag_min_interval_s, 2) * HZ;
+	unsigned long end = jiffies + 3 * HZ;
+	ssize_t n;
+
+	if (!snap->buf)
+		return -ENODEV;
+	while (!mutex_trylock(&data->diag_lock)) {
+		if (time_after(jiffies, end))
+			return -EBUSY;      /* a poll iteration (DP kick, recovery) holds it */
+		if (msleep_interruptible(20))
+			return -EINTR;
+	}
+	if (!snap->valid || time_after_eq(jiffies, snap->at + floor)) {
+		struct hh983_diag_ctx c = { .data = data, .buf = snap->buf };
+
+		if (!hh983_diag_steady(data)) {
+			mutex_unlock(&data->diag_lock);
+			return -EAGAIN;
+		}
+		fill(&c);
+		hh983_diag_put(&c, "xfers_local=%d\nxfers_remote=%d\nerr=%d\n",
+			       c.local, c.remote, c.err);
+		snap->len = c.len;
+		snap->at = jiffies;
+		snap->valid = true;
+		dev_dbg(dev, "diag snapshot: %d local + %d back-channel transfers, err %d\n",
+			c.local, c.remote, c.err);
+	}
+	n = scnprintf(out, PAGE_SIZE, "t_ms=%u\n", jiffies_to_msecs(jiffies - snap->at));
+	n += scnprintf(out + n, PAGE_SIZE - n, "%.*s", snap->len, snap->buf);
+	mutex_unlock(&data->diag_lock);
+	return n;
+}
+
+static ssize_t timing_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct hh983_data *data = i2c_get_clientdata(to_i2c_client(dev));
+
+	if (!data)
+		return -ENODEV;
+	return hh983_diag_show(data, buf, &data->snap_timing, hh983_diag_timing);
+}
+
+static ssize_t timing_overrides_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct hh983_data *data = i2c_get_clientdata(to_i2c_client(dev));
+
+	if (!data)
+		return -ENODEV;
+	return hh983_diag_show(data, buf, &data->snap_overrides, hh983_diag_overrides);
+}
+
+static DEVICE_ATTR_RO(timing);
+static DEVICE_ATTR_RO(timing_overrides);
+
+static struct attribute *hh983_diag_attrs[] = {
+	&dev_attr_timing.attr,
+	&dev_attr_timing_overrides.attr,
+	NULL,
+};
+
+static const struct attribute_group hh983_diag_group = {
+	.name = "diag",
+	.attrs = hh983_diag_attrs,
+};
+
+/* Every mode's poll runs through here: one iteration at a time under
+ * diag_lock, so a diag read never lands in the middle of one. */
+static void hh983_poll_work_fn(struct work_struct *work)
+{
+	struct hh983_data *data = container_of(work, struct hh983_data, link_work.work);
+
+	mutex_lock(&data->diag_lock);
+	data->poll_fn(work);
+	data->polls++;
+	mutex_unlock(&data->diag_lock);
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 static int hh983_probe(struct i2c_client *client)
 #else
@@ -3114,6 +3581,7 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 
 	data->client = client;
 	data->deser_addr = 0x2C;  /* Default deserializer address */
+	mutex_init(&data->diag_lock);
 	data->mode = config_mode;
 	i2c_set_clientdata(client, data);
 
@@ -3173,7 +3641,8 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 
 		/* Start link monitoring */
 		data->link_up = true;
-		INIT_DELAYED_WORK(&data->link_work, hh983_link_work_fn);
+		data->poll_fn = hh983_link_work_fn;
+		INIT_DELAYED_WORK(&data->link_work, hh983_poll_work_fn);
 		hh983_poll_owner = data;
 		if (poll_interval_ms > 0)
 			schedule_delayed_work(&data->link_work,
@@ -3186,7 +3655,8 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 		data->guard_dtg_count = 0;
 		data->guard_wedged = false;
 		data->guard_wedge_armed = false;
-		INIT_DELAYED_WORK(&data->link_work, hh983_des988_dtg_work_fn);
+		data->poll_fn = hh983_des988_dtg_work_fn;
+		INIT_DELAYED_WORK(&data->link_work, hh983_poll_work_fn);
 		hh983_poll_owner = data;
 		if (poll_interval_ms > 0)
 			schedule_delayed_work(&data->link_work,
@@ -3206,7 +3676,8 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 		/* Sets dp_events, which is "CS1.0" here: the guard kicks the DP
 		 * RX only on later silicon. */
 		hh983_detect_silicon(data);
-		INIT_DELAYED_WORK(&data->link_work, hh983_dp_guard_work_fn);
+		data->poll_fn = hh983_dp_guard_work_fn;
+		INIT_DELAYED_WORK(&data->link_work, hh983_poll_work_fn);
 		hh983_poll_owner = data;
 		if (poll_interval_ms > 0)
 			schedule_delayed_work(&data->link_work,
@@ -3215,6 +3686,15 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 			dev_warn(&client->dev,
 				 "dp_guard needs poll_interval_ms <= 2000 to cut the stream within the panel tolerance (~5 s)\n");
 	}
+
+	/* diag/timing, diag/timing_overrides: read on request (display-hub) */
+	data->snap_timing.buf = devm_kzalloc(&client->dev, PAGE_SIZE, GFP_KERNEL);
+	data->snap_overrides.buf = devm_kzalloc(&client->dev, PAGE_SIZE, GFP_KERNEL);
+	if (data->snap_timing.buf && data->snap_overrides.buf &&
+	    sysfs_create_group(&client->dev.kobj, &hh983_diag_group) == 0)
+		data->diag_group = true;
+	else
+		dev_warn(&client->dev, "diag/ attributes not created\n");
 
 	dev_info(&client->dev, "HH983 initialization successful (mode=%d, poll=%s%s%s)\n",
 		 data->mode,
@@ -3242,7 +3722,9 @@ static void hh983_shutdown(struct i2c_client *client)
 	if (data->mode == 0 && dp_guard) {
 		cancel_delayed_work_sync(&data->link_work);
 		dev_info(&client->dev, "shutdown: cutting 984 video stream\n");
+		mutex_lock(&data->diag_lock);
 		hh983_guard_cut_stream(data);
+		mutex_unlock(&data->diag_lock);
 	} else if (data->mode == 2 && dtg_check) {
 		/* Stop the wedge poll; mode 2 owns no stream state to unwind. */
 		cancel_delayed_work_sync(&data->link_work);
@@ -3254,6 +3736,12 @@ static void hh983_remove(struct i2c_client *client)
 	struct hh983_data *data = i2c_get_clientdata(client);
 
 	dev_info(&client->dev, "HH983 driver removed\n");
+
+	/* No diag read may start or still run past this point (sysfs drains them) */
+	if (data && data->diag_group) {
+		sysfs_remove_group(&client->dev.kobj, &hh983_diag_group);
+		data->diag_group = false;
+	}
 
 	if (data && data->initialized) {
 		/* Stop link monitor before tearing down hardware
