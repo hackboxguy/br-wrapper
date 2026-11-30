@@ -69,6 +69,12 @@ behind it. Bench: 7 of 7 recoveries with one kick each (reload + 6 RH850 re-init
 5.6 s after the kick; cold boot: kick at 9.3 s, video at 14.9 s. The limit was 3 until a CS2.0
 12.3" NQ5 cold boot needed all three (two locked the PHY with no stream); it is 6 now.
 
+Where the 983HH's RH850 owns DP HPD (`0x67` `0x0319` `CAPS` bit 0, see `dp_kick_skipped`) the kick
+is skipped, and so is the 983 digital reset that `rmmod` used to end with: both put the 983's own
+"HH983" EDID back and drop the DP link, and nothing on the Pi restores that (the DIP script sees
+the profile running and skips its re-init). With an older module, a reload on those boards needs a
+`0x0300 = 0x11` afterwards.
+
 `hh983_apb_write()` also changed. It wrote address, DATA0 and then APB_CTL; on the CS2.0 the APB
 write starts on the DATA3 (0x4E) write, TI's order (enable, address, DATA0..DATA3), and the old
 order never landed (LINK_ENABLE read back unchanged). Every HPD toggle the driver did on CS2.0,
@@ -91,6 +97,7 @@ use this path.
 | **`ser_unique_id3`**, **`ser_mask_id_rev`** | | 1 | read-only: the 983's revision bytes read at probe (UNIQUE_ID_3 bit 6 = CS1.0) |
 | **`dp_kick_max`**, **`dp_kick_hpd_ms`** | **6**, **1000** | 1 | not CS1.0: DP RX kicks (983 digital reset + HPD low) while no DP video arrives, re-armed by video; 0 = never; see above |
 | **`dp_kick_count`** | | 1 | read-only: DP RX kicks since load |
+| **`dp_kick_skipped`** | | 1 | read-only: kicks skipped because the 983HH's RH850 owns DP HPD: 983_manager's `0x67` `0x0319` (`CAPS`, high nibble `0xE` = valid) bit 0, set on the 12.3" OLDI CS2.0 profiles (EDID in the 983's built-in slot); no firmware-version test, firmware without `CAPS` answers `0xFF` there and keeps the kick. A kick there would put the 983's own "HH983" EDID back and has cost the FPD link on the bench. If `0x67` does not answer, the kick goes ahead as before |
 | `link_retrain_after`, `link_retrain_max`, `link_retrain_reset`, `link_retrain_hpd_ms`, `force_retrain` | 0, 10, 2, 200, 0 | 1 | FPD-Link re-train, off by default (it recovered none of the natural losses) |
 | `link_lost_count`, `link_retrain_count`, `link_retrain_ok_count` | | 1 | read-only: 988 losses (fault A), re-trains |
 | **`link_lost_poll_s`** | **30** | 1 | poll interval while the 988 is unreachable (fault A); 0 = keep `poll_interval_ms` |

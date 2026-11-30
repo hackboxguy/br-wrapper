@@ -371,6 +371,31 @@ static int dp_kick_hpd_ms = 1000;
 module_param(dp_kick_hpd_ms, int, 0644);
 MODULE_PARM_DESC(dp_kick_hpd_ms, "Modes 0 and 1, not CS1.0: HPD low time of a DP RX kick in ms (default 1000; 200 is too short for the HDMI-to-DP converter)");
 
+/* No DP RX kick when the 983HH's RH850 owns DP HPD (2026-11-30).
+ *
+ * On the 12.3" OLDI CS2.0 profiles 983_manager installs the panel EDID into
+ * the 983 firmware's built-in slot and raises HPD itself once the receiver
+ * is final.  A kick's digital reset makes the 983 firmware put its own
+ * "HH983" 4K EDID back, so a PC on the DP input reads the wrong EDID, and on
+ * the bench the CS2.0 FPD link was lost after digital resets with the link
+ * up.  So before a kick, ask the RH850 (0x67) whether it owns HPD and skip
+ * the kick if it does: register 0x0319 (CAPS), high nibble 0xE = valid,
+ * bit 0 OWNS_DP_HPD.  The test is the CAPS register alone, not a firmware
+ * version: firmware without it answers 0xFF there (not valid), so it keeps
+ * the kick.  One read per kick decision, nothing in the normal poll.  If
+ * 0x67 does not answer (no 983HH, or the RH850 busy) the kick goes ahead as
+ * before.
+ */
+#define RH850_ADDR             0x67
+#define RH850_REG_CAPS         0x0319
+#define RH850_CAPS_VALID_MASK  0xF0
+#define RH850_CAPS_VALID       0xE0
+#define RH850_CAPS_OWNS_DP_HPD 0x01
+
+static int dp_kick_skipped;
+module_param(dp_kick_skipped, int, 0444);
+MODULE_PARM_DESC(dp_kick_skipped, "DP RX kicks skipped because the 983HH's RH850 owns DP HPD (read-only)");
+
 static int ser_unique_id3 = -1;
 module_param(ser_unique_id3, int, 0444);
 MODULE_PARM_DESC(ser_unique_id3, "Mode 1: the 983's UNIQUE_ID_3 fuse byte read at probe, bit 6 = CS1.0 (read-only; -1 = not read)");
@@ -2346,6 +2371,29 @@ static void hh983_bus_check(struct hh983_data *data)
  *
  * Fallback: blind recovery after 10+ poll cycles with no events.
  */
+/* 983_manager status slave (0x67): 16-bit register address, n data bytes. */
+static int hh983_rh850_read(struct i2c_client *client, u16 reg, u8 *val, u16 n)
+{
+	u8 adr[2] = { reg >> 8, reg & 0xFF };
+	struct i2c_msg msgs[2] = {
+		{ .addr = RH850_ADDR, .flags = 0, .len = 2, .buf = adr },
+		{ .addr = RH850_ADDR, .flags = I2C_M_RD, .len = n, .buf = val },
+	};
+
+	return i2c_transfer(client->adapter, msgs, 2) == 2 ? 0 : -EIO;
+}
+
+/* True when the RH850 says it owns DP HPD -- see dp_kick_skipped. */
+static bool hh983_rh850_owns_hpd(struct i2c_client *client)
+{
+	u8 v;
+
+	if (hh983_rh850_read(client, RH850_REG_CAPS, &v, 1) < 0)
+		return false;
+	return (v & RH850_CAPS_VALID_MASK) == RH850_CAPS_VALID &&
+	       (v & RH850_CAPS_OWNS_DP_HPD);
+}
+
 /* Not CS1.0: kick a DP RX that brings no video -- see dp_kick_max.
  * Returns true when it kicked. */
 static bool hh983_dp_kick(struct hh983_data *data)
@@ -2368,6 +2416,17 @@ static bool hh983_dp_kick(struct hh983_data *data)
 
 	if (++data->dp_nolock < DP_KICK_POLLS || data->dp_kicks >= dp_kick_max)
 		return false;
+
+	if (hh983_rh850_owns_hpd(client)) {
+		/* Count it as spent so this episode asks once, re-armed by video. */
+		data->dp_nolock = 0;
+		data->dp_kicks = dp_kick_max;
+		dp_kick_skipped++;
+		dev_notice(&client->dev,
+			   "No DP video for %d polls (VP_STS=0x%02X), but the RH850 owns DP HPD (EDID slot profile): no kick\n",
+			   DP_KICK_POLLS, vp_sts);
+		return false;
+	}
 
 	phy = hh983_apb_read(client, APB_PHY_STATUS);
 	data->dp_nolock = 0;
@@ -3259,12 +3318,28 @@ static void hh983_remove(struct i2c_client *client)
 		/* Disable GPIO4 REM_INT forwarding */
 		hh983_write_reg(client, SER_GPIO4_CONFIG, 0x00);
 
-		/* Digital reset to force a clean link state.
-		 * On next probe, another reset + HPD toggle will
-		 * re-establish both FPDLink and DP paths.
+		/* Digital reset to force a clean link state (2026-03-03, when
+		 * probe() still ran a recovery -- reset + HPD toggle -- that
+		 * re-established the FPD-Link and DP paths afterwards; probe no
+		 * longer does, see there).
+		 *
+		 * Not when the 983HH's RH850 owns DP HPD (the same test as the DP
+		 * kick, dp_kick_skipped): on those profiles the RH850 installed
+		 * the EDID in the 983's slot and brought the DP receiver up, and a
+		 * digital reset puts the 983's built-in "HH983" EDID back and
+		 * drops the DP link. Nothing on the Pi restores that: the next
+		 * probe does no recovery, and the DIP script sees the profile
+		 * still running and skips its re-init, so the panel stayed black
+		 * across a Pi reboot (.19, 983_manager v01.29, 2026-11-30). A
+		 * driver reload there now leaves the 983 as the RH850 set it.
 		 */
-		hh983_write_reg(client, SER_RESET_CTL, SER_DIGITAL_RESET_0);
-		dev_info(&client->dev, "Digital reset issued for clean state on next probe\n");
+		if (hh983_rh850_owns_hpd(client)) {
+			dev_info(&client->dev,
+				 "RH850 owns DP HPD: no digital reset on remove, the 983 stays as the RH850 set it\n");
+		} else {
+			hh983_write_reg(client, SER_RESET_CTL, SER_DIGITAL_RESET_0);
+			dev_info(&client->dev, "Digital reset issued for clean state on next probe\n");
+		}
 	}
 }
 
