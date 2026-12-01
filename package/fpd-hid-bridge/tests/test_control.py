@@ -238,7 +238,7 @@ class Channel0(Base):
         self.assertEqual(d["ser_mcu"], {"version": "1.17", "build": "2026-10-28 14:48"})
         self.assertEqual(d["serializer"], {"config_mode": 1, "unique_id3": 0, "mask_id_rev": 48})
         self.assertEqual(d["touch"], {"contacts": 0, "max_x": 0, "max_y": 0, "width_mm": 323, "height_mm": 182})
-        self.assertEqual(d["bridge"], "0.2.0")
+        self.assertEqual(d["bridge"], "0.3.0")
         self.assertEqual(d["profile"], "service")
         self.assertEqual(d["usb"], {"serial": "1000000005d9f56d-svc", "product": "FPD Remote Display (14.6-fhd, service)"})
         self.assertEqual(d["net"], {"lo": "127.0.0.1", "lease": "10.83.83.2"})
@@ -516,6 +516,121 @@ class Channel1(Base):
         time.sleep(0.2)
         r = b.call(1, {"version": "1.0", "command": "get_status"})
         self.assertEqual((r["code"], r["message"]), ("als_down", "als-dimmer not reachable"))
+
+
+class LdControls(Base):
+    """ld_controls.* over channel 2 (§6, §7) and the ld_controls / lux events (§8), bridge 0.3.0."""
+
+    def test_get_set_restore_pass_through_with_client_usb(self):
+        b = self.start()
+        r = b.call(2, {"v": 1, "id": 5, "cmd": "ld_controls.get"})
+        self.assertEqual((r["id"], r["ok"], r["data"]["fpga"]), (5, True, "legacy"))
+        r = b.call(2, {"v": 1, "id": 6, "cmd": "ld_controls.set", "params": {"alpha1": 48, "client": "web"}})
+        self.assertEqual((r["id"], r["data"]["written"]), (6, {"alpha1": 48}))
+        q = [x for x in self.hub.requests if x["cmd"] == "ld_controls.set"][-1]
+        self.assertEqual(q["params"], {"alpha1": 48, "client": "usb"}, "the host cannot pose as another writer")
+        r = b.call(2, {"v": 1, "id": 7, "cmd": "ld_controls.set"})            # no params: the hub's bad_params
+        self.assertEqual([x for x in self.hub.requests if x["cmd"] == "ld_controls.set"][-1]["params"], {"client": "usb"})
+        r = b.call(2, {"v": 1, "id": 8, "cmd": "ld_controls.restore", "params": {"force": True}})
+        self.assertTrue(r["ok"])
+        q = [x for x in self.hub.requests if x["cmd"] == "ld_controls.restore"][-1]
+        self.assertEqual(q["params"], {"force": True, "client": "usb"})
+        self.assertEqual(b.call(0, {"command": "get_info"})["data"]["features"], ["ld_controls", "lux_event"])
+
+    def test_limits(self):
+        b = self.start()
+        time.sleep(1.1)
+        ok = [b.call(2, {"v": 1, "id": i, "cmd": "ld_controls.set", "params": {"ld": True}}) for i in range(3)]
+        self.assertEqual([r["ok"] for r in ok[:2]], [True, True])
+        self.assertEqual(ok[2]["error"], {"code": "busy", "reason": "rate_limited", "message": "display busy"})
+        self.assertEqual(self.hub.count("ld_controls.set"), 2)
+        r1 = b.call(2, {"v": 1, "id": 10, "cmd": "ld_controls.restore"})
+        r2 = b.call(2, {"v": 1, "id": 11, "cmd": "ld_controls.restore"})
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r2["error"]["reason"], "rate_limited", "one restore per 10 s")
+        # a get at 1 Hz (and faster) always reaches the hub: it answers from its record
+        for i in range(5):
+            self.assertTrue(b.call(2, {"v": 1, "id": 20 + i, "cmd": "ld_controls.get"})["ok"])
+        self.assertEqual(self.hub.count("ld_controls.get"), 5)
+
+    def test_flash_lock_back_off(self):
+        b = self.start()
+        self.hub.flash_lock = True
+        r = b.call(2, {"v": 1, "id": 1, "cmd": "ld_controls.set", "params": {"ld": False}})
+        self.assertEqual(r["error"]["reason"], "flash_lock")
+        r = b.call(2, {"v": 1, "id": 2, "cmd": "ld_controls.set", "params": {"ld": False}})
+        self.assertEqual(r["error"]["reason"], "backoff")
+        self.assertEqual(self.hub.count("ld_controls.set"), 1)
+        # the get still goes to the hub during the back-off (the record needs no bus)
+        self.assertTrue(b.call(2, {"v": 1, "id": 3, "cmd": "ld_controls.get"})["ok"])
+
+    def test_restore_after_a_usb_panel_power_on(self):
+        b = self.start()
+        b.call(0, {"command": "panel_power", "on": 1})
+        end = time.time() + 3
+        while time.time() < end and not self.hub.count("ld_controls.restore"):
+            time.sleep(0.05)
+        q = [x for x in self.hub.requests if x["cmd"] == "ld_controls.restore"]
+        self.assertEqual(len(q), 1)
+        self.assertEqual(q[0]["params"], {"client": "usb"})
+        time.sleep(1.2)
+        b.call(0, {"command": "panel_power", "on": 0})
+        time.sleep(1.5)
+        self.assertEqual(self.hub.count("ld_controls.restore"), 1, "not after a power-off")
+
+    def test_ld_controls_event_snapshot_and_changes(self):
+        b = self.start()
+        r = b.call(3, {"subscribe": ["ld_controls"]})
+        self.assertEqual(r["data"]["subscribed"], ["ld_controls"])
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "ld_controls" for e in ev)))
+        snap = [e for e in b.events if e["event"] == "ld_controls"][0]["data"]
+        self.assertEqual((snap["by"], snap["revision"], snap["controls"]["pc_strength"]["value"]), ("snapshot", 3, 160))
+        subs = [x["params"]["events"] for x in self.hub.requests if x["cmd"] == "hub.subscribe"]
+        self.assertIn(["ld_controls.changed"], subs)
+        b.events.clear()
+        ch = dict(LD_SNAPSHOT_CHANGED)
+        self.hub.push_events([{"event": "ld_controls.changed", "data": ch}])
+        b.call(2, {"v": 1, "id": 1, "cmd": "hub.ping"})        # the hub sends events with its next reply
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "ld_controls" for e in ev)))
+        ev = [e for e in b.events if e["event"] == "ld_controls"][0]["data"]
+        self.assertEqual((ev["by"], ev["revision"]), ("web", 4))
+        # unsubscribed: the hub subscription goes too
+        b.call(3, {"subscribe": []})
+        time.sleep(0.3)                                       # the reply first, then the hub
+        self.assertEqual(self.hub.requests[-1]["cmd"], "hub.unsubscribe")
+
+    def test_lux_event(self):
+        b = self.start()
+        b.call(3, {"subscribe": ["lux"]})
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "lux" for e in ev)))
+        self.assertEqual([e["data"] for e in b.events if e["event"] == "lux"], [{"lux": 1.0, "valid": True}])
+        b.events.clear()
+        self.als.replies["get_status"]["lux"] = 1.8          # within 1 lux: no event
+        b.wait_events(1.5)
+        self.assertEqual([e for e in b.events if e["event"] == "lux"], [])
+        self.als.replies["get_status"]["lux"] = 250.0
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "lux" for e in ev)))
+        self.assertEqual([e["data"]["lux"] for e in b.events if e["event"] == "lux"], [250.0])
+        b.events.clear()
+        self.als.replies["get_status"]["lux"] = 254.0          # within 2 %: no event
+        b.wait_events(1.5)
+        self.assertEqual([e for e in b.events if e["event"] == "lux"], [])
+        self.assertEqual(self.hub.count("als.read"), 0, "no hub read while als-dimmer's lux is live")
+
+    def test_lux_falls_back_to_the_hub_when_stale(self):
+        self.als.replies["get_status"]["lux"] = 9.0
+        self.als.replies["get_status"]["lux_age_ms"] = 60000   # manual mode with minimal_i2c
+        self.hub.replies["als.read"] = {"lux": 412.0, "raw": [0, 0, 1, 156], "valid": True}
+        b = self.start()
+        b.call(3, {"subscribe": ["lux"]})
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "lux" for e in ev)))
+        self.assertEqual([e["data"]["lux"] for e in b.events if e["event"] == "lux"], [412.0])
+        time.sleep(3.2)
+        self.assertLessEqual(self.hub.count("als.read"), 3, "the 2 s floor")
+
+
+LD_SNAPSHOT_CHANGED = {"fpga": "legacy", "applied": True, "revision": 4, "by": "web",
+                       "controls": {"ld": {"value": False, "source": "remembered", "age_s": 0.0}}}
 
 
 # --------------------------------------------------------------------------- channel 3
@@ -862,6 +977,46 @@ class FpdCtl(Base):
             t.join(1)
             ctl_end.close()
             relay_end.close()
+
+    def test_fpd_ctl_soak(self):
+        """fpd-ctl soak: 3 s of the 1 Hz load against the real bridge; the summary counts every
+        reply and the events, and nothing is refused at 1 Hz."""
+        import io
+        import threading
+        mod = load_fpd_ctl()
+        b = self.start()
+        ctl_end, relay_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stop = []
+
+        def relay():
+            import select
+            while not stop:
+                r, _, _ = select.select([relay_end, b.host], [], [], 0.2)
+                if relay_end in r:
+                    b.host.send(relay_end.recv(65)[1:])
+                if b.host in r:
+                    relay_end.send(b.host.recv(64))
+        t = threading.Thread(target=relay, daemon=True)
+        t.start()
+        out, old = io.StringIO(), sys.stdout
+        try:
+            c = mod.Bridge.__new__(mod.Bridge)
+            c.fd, c.seq, c.hub_id, c.events = ctl_end.fileno(), 1, 1, []
+            sys.stdout = out
+            mod.soak(c, 3, False)
+        finally:
+            sys.stdout = old
+            stop.append(1)
+            t.join(1)
+            ctl_end.close()
+            relay_end.close()
+        s = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(s["fpga"], "legacy")
+        for k in ("ld_controls.get", "ld_controls.set", "get_status", "set_brightness"):
+            self.assertEqual(list(s["replies"][k]), ["ok"], (k, s["replies"][k]))
+            self.assertGreaterEqual(s["replies"][k]["ok"], 3)
+        self.assertIn("ld_controls", s["events"])
+        self.assertIn("lux", s["events"])
 
     def test_events_subscribe_again_after_a_bridge_restart(self):
         """A restart of the bridge alone keeps the host's node: fpd-ctl events subscribes again

@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -47,6 +48,8 @@ enum { CH_BRIDGE = 0, CH_ALS = 1, CH_HUB = 2, CH_EVENTS = 3 };
 #define INFO_FLOOR_MS 10000      /* §7: display.get_info */
 #define READ_FLOOR_MS 2000       /* §7: semantic reads, get_ld_status */
 #define BACKOFF_MS 5000          /* §7: after busy / flash_lock */
+#define LDRESTORE_MS 10000       /* §7: ld_controls.restore at most once per 10 s */
+#define LUX_HEARTBEAT_MS 10000   /* §8: a lux event at least this often while subscribed */
 #define INFLIGHT_MS 3000         /* a bus request that ran into the wait may still be running */
 #define LINE_CAP (64 * 1024)     /* display-hub's own line limit */
 #define EVQ_MAX 32
@@ -513,6 +516,8 @@ static struct cache ldst_c = { .cmd = "get_ld_status" };
 
 static double backoff_until;
 static double power_t[2];    /* panel power sets: <= 2 per second */
+static double ldset_t[2];    /* ld_controls.set: <= 2 per second */
+static double ldrestore_at;  /* the last ld_controls.restore a host asked for */
 static double alsw_t[10];    /* channel-1 writes: <= 10 per second */
 
 static double cache_age(const struct cache *c)
@@ -654,12 +659,16 @@ static void cached_read(struct cache *c, double floor_ms, struct rd *r)
 }
 
 static double reread_due;   /* a panel.get_power 1 s after a set, for the panel_power event */
+static double ldrestore_due; /* ld_controls.restore after a panel power-on this bridge made */
+static int ldrestore_tries;
 static unsigned sub;
 
 /* panel.set_power: the full hub request (consumed). Returns RD_OK / RD_ERR with *reply, RD_DOWN,
  * or RD_GATE with *why. */
 static int power_set(cJSON *req, cJSON **reply, const char **why)
 {
+	const cJSON *on = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(req, "params"), "on");
+	const int power_on = cJSON_IsTrue(on) || (cJSON_IsNumber(on) && on->valuedouble != 0);
 	int h;
 
 	*reply = NULL;
@@ -671,6 +680,12 @@ static int power_set(cJSON *req, cJSON **reply, const char **why)
 		return RD_GATE;
 	}
 	h = hub_call(req, 1, reply);
+	if (h == H_OK && power_on) {
+		/* The FPGA comes back at its power-up values: ask the hub to re-apply its LD record
+		 * (display-hub protocol.md §6.2b) once the panel is up, as the web gateway does. */
+		ldrestore_due = now_ms() + 1000;
+		ldrestore_tries = 0;
+	}
 	if (h == H_DOWN)
 		return RD_DOWN;
 	if (h == H_ERR)
@@ -682,11 +697,12 @@ static int power_set(cJSON *req, cJSON **reply, const char **why)
 
 /* ===================================================================== events */
 
-enum { EV_BRIGHTNESS = 1, EV_MODE = 2, EV_PRIVACY = 4, EV_PANEL = 8, EV_DEVICE = 16 };
-#define EV_ALS (EV_BRIGHTNESS | EV_MODE | EV_PRIVACY)
+enum { EV_BRIGHTNESS = 1, EV_MODE = 2, EV_PRIVACY = 4, EV_PANEL = 8, EV_DEVICE = 16, EV_LDC = 32, EV_LUX = 64 };
+#define EV_ALS (EV_BRIGHTNESS | EV_MODE | EV_PRIVACY | EV_LUX)
 #define EV_HUB (EV_PANEL | EV_DEVICE)
-static const char *const ev_names[] = { "brightness", "mode", "privacy", "panel_power", "device" };
-#define EV_COUNT 5
+#define EV_HUBSUB (EV_DEVICE | EV_LDC)   /* backed by a hub.subscribe */
+static const char *const ev_names[] = { "brightness", "mode", "privacy", "panel_power", "device", "ld_controls", "lux" };
+#define EV_COUNT 7
 
 static char *last[4];   /* brightness, mode, privacy, panel_power: the last value seen, printed */
 static struct { const char *name; char state[16]; } devs[] = {
@@ -702,6 +718,8 @@ static unsigned long ev_dropped;
  * and the node stays unwritable (no POLLOUT) until something opens it again. */
 static double unread_check;
 static double als_due, hubpoll_due;
+static double ldsnap_due;            /* the ld_controls snapshot after subscribing */
+static double lux_sent = -1e9, lux_sent_at;   /* the last lux event: value, time */
 
 static void ev_push(const char *name, cJSON *data)
 {
@@ -767,15 +785,30 @@ static void dev_seen(const char *name, const char *state)
 	}
 }
 
-static void hub_subscribe(int on)
+/* The hub events behind the host's subscriptions: device.state / fpga.reconfigured for "device",
+ * ld_controls.changed for "ld_controls". All of the bridge's hub subscriptions are replaced. */
+static void hub_subscribe(unsigned mask)
 {
 	cJSON *p = cJSON_CreateObject(), *ev = cJSON_CreateArray(), *rep;
 
-	cJSON_AddItemToArray(ev, cJSON_CreateString("device.state"));
-	cJSON_AddItemToArray(ev, cJSON_CreateString("fpga.reconfigured"));
+	cJSON_AddItemToArray(ev, cJSON_CreateString("*"));
 	cJSON_AddItemToObject(p, "events", ev);
-	if (hub_cmd(on ? "hub.subscribe" : "hub.unsubscribe", p, 0, &rep) != H_OK)
-		DBG("display-hub: %s failed", on ? "hub.subscribe" : "hub.unsubscribe");
+	if (hub_cmd("hub.unsubscribe", p, 0, &rep) != H_OK)
+		DBG("display-hub: hub.unsubscribe failed");
+	cJSON_Delete(rep);
+	if (!(mask & EV_HUBSUB))
+		return;
+	p = cJSON_CreateObject();
+	ev = cJSON_CreateArray();
+	if (mask & EV_DEVICE) {
+		cJSON_AddItemToArray(ev, cJSON_CreateString("device.state"));
+		cJSON_AddItemToArray(ev, cJSON_CreateString("fpga.reconfigured"));
+	}
+	if (mask & EV_LDC)
+		cJSON_AddItemToArray(ev, cJSON_CreateString("ld_controls.changed"));
+	cJSON_AddItemToObject(p, "events", ev);
+	if (hub_cmd("hub.subscribe", p, 0, &rep) != H_OK)
+		DBG("display-hub: hub.subscribe failed");   /* an older hub: no ld_controls.changed */
 	cJSON_Delete(rep);
 }
 
@@ -785,8 +818,8 @@ static void hub_up_changed(int up)
 	hub_answering = 1;
 	inflight_until = 0;
 	dev_seen("hub", up ? "present" : "absent");
-	if (up && (sub & EV_DEVICE))
-		hub_subscribe(1);
+	if (up && (sub & EV_HUBSUB))
+		hub_subscribe(sub);
 	if (up && (sub & EV_HUB))
 		hubpoll_due = now_ms();
 }
@@ -810,6 +843,8 @@ static void hub_event(cJSON *m)
 		cJSON_AddStringToObject(o2, "device", "fpga");
 		cJSON_AddTrueToObject(o2, "reconfigured");
 		ev_push("device", o2);
+	} else if (!strcmp(ev->valuestring, "ld_controls.changed") && (sub & EV_LDC) && cJSON_IsObject(d)) {
+		ev_push("ld_controls", cJSON_Duplicate(d, 1));
 	} else if (!strcmp(ev->valuestring, "events_dropped")) {
 		cJSON *c = cJSON_GetObjectItemCaseSensitive(d, "count");
 
@@ -833,8 +868,14 @@ static void set_subscription(unsigned mask)
 			devs[i].state[0] = 0;
 		dev_seen("hub", hub.fd >= 0 ? "present" : "absent");
 	}
-	if (hub.fd >= 0 && ((mask ^ old) & EV_DEVICE))
-		hub_subscribe(!!(mask & EV_DEVICE));
+	if (hub.fd >= 0 && ((mask ^ old) & EV_HUBSUB))
+		hub_subscribe(mask);
+	if (mask & EV_LDC)
+		ldsnap_due = now_ms();   /* the snapshot: one ld_controls.get */
+	else
+		ldsnap_due = 0;
+	if ((mask & EV_LUX) && !(old & EV_LUX))
+		lux_sent = -1e9;         /* the first poll sends the snapshot */
 	if (mask & EV_ALS)
 		als_due = now_ms();
 	if (mask & EV_HUB)
@@ -923,7 +964,105 @@ static void ev_started(int cfd)
 	cJSON_Delete(e);
 }
 
-/* als-dimmer get_status (no I2C, review M3), 1 Hz while brightness / mode / privacy is
+/* The lux event (§8): from get_status's lux (no I2C of its own). When als-dimmer says its lux is
+ * older than 2 s (lux_age_ms: manual mode with minimal_i2c, the 12.3" NQ1), the hub's als.read
+ * under the 2 s channel-2 floor instead. Sent when it moved by more than 1 lux or 2 %, at most
+ * once per poll (1 s), and at least every 10 s. */
+static void lux_seen(const cJSON *d)
+{
+	const cJSON *lx = cJSON_GetObjectItemCaseSensitive(d, "lux");
+	const cJSON *la = cJSON_GetObjectItemCaseSensitive(d, "lux_age_ms");
+	double lux, age_s = -1, t = now_ms(), step;
+	cJSON *e;
+
+	if (!cJSON_IsNumber(lx))
+		return;
+	lux = lx->valuedouble;
+	if (cJSON_IsNumber(la))
+		age_s = la->valuedouble / 1000.0;
+	if (age_s > 2.0) {
+		struct rd r;
+
+		cached_read(&read_c[R_ALS], READ_FLOOR_MS, &r);
+		if (r.kind == RD_OK) {
+			const cJSON *hl = cJSON_GetObjectItemCaseSensitive(r.data, "lux");
+			const cJSON *hv = cJSON_GetObjectItemCaseSensitive(r.data, "valid");
+
+			if (cJSON_IsNumber(hl) && !cJSON_IsFalse(hv)) {
+				lux = hl->valuedouble;
+				age_s = r.age_s;
+			}
+		}
+		cJSON_Delete(r.data);
+		cJSON_Delete(r.err);
+	}
+	step = lux_sent > 0 ? lux_sent * 0.02 : 0;
+	if (step < 1.0)
+		step = 1.0;
+	if (lux_sent > -1e8 && fabs(lux - lux_sent) <= step && t - lux_sent_at < LUX_HEARTBEAT_MS)
+		return;
+	lux_sent = lux;
+	lux_sent_at = t;
+	e = cJSON_CreateObject();
+	cJSON_AddNumberToObject(e, "lux", lux);
+	cJSON_AddBoolToObject(e, "valid", lux >= 0);
+	if (age_s >= 0)
+		set_num(e, "age_s", round1(age_s));
+	ev_push("lux", e);
+}
+
+/* The ld_controls snapshot after subscribing: one hub ld_controls.get (no I2C on the legacy FPGA
+ * once its type is known; the hub's own 10 s floor on the Spartan-7). Tried again in 1 s while a
+ * bus request is in flight. */
+static void ld_snapshot(void)
+{
+	cJSON *rep, *d;
+
+	if (gate() && !strcmp(gate(), "in_flight")) {
+		ldsnap_due = now_ms() + 1000;
+		return;
+	}
+	ldsnap_due = 0;
+	if (hub_cmd("ld_controls.get", NULL, 1, &rep) == H_OK) {
+		d = cJSON_DetachItemFromObjectCaseSensitive(rep, "data");
+		if (cJSON_IsObject(d)) {
+			cJSON_AddStringToObject(d, "by", "snapshot");
+			ev_push("ld_controls", d);
+		} else {
+			cJSON_Delete(d);
+		}
+	}
+	cJSON_Delete(rep);   /* an older hub, or a display without LD controls: no event */
+}
+
+/* ld_controls.restore after a panel power-on this bridge made (client "usb"). While the bus is
+ * reserved or the hub is down: again in 5 s, 12 times at most (as the web gateway does). */
+static void ld_restore_after_power_on(void)
+{
+	cJSON *p, *rep;
+	const char *g = gate();
+	int h;
+
+	if (g) {
+		ldrestore_due = ++ldrestore_tries < 12 ? now_ms() + 5000 : 0;
+		return;
+	}
+	p = cJSON_CreateObject();
+	cJSON_AddStringToObject(p, "client", "usb");
+	h = hub_cmd("ld_controls.restore", p, 1, &rep);
+	if (h == H_DOWN || (h == H_ERR && is_busy(cJSON_GetObjectItemCaseSensitive(rep, "error"), NULL))) {
+		if (h == H_ERR)
+			note_flash_lock(cJSON_GetObjectItemCaseSensitive(rep, "error"));
+		ldrestore_due = ++ldrestore_tries < 12 ? now_ms() + 5000 : 0;
+	} else {
+		ldrestore_due = 0;   /* done, or no LD controls here / an older hub */
+		if (h == H_OK)
+			LOG("LD record re-applied after the panel power-on");
+	}
+	cJSON_Delete(rep);
+}
+
+/* als-dimmer get_status (no I2C, review M3), 1 Hz while brightness / mode / privacy / lux is
  * subscribed. Never get_ld_status. */
 static void poll_als(void)
 {
@@ -969,6 +1108,8 @@ static void poll_als(void)
 					      cJSON_CreateBool(cJSON_IsTrue(fl)) : cJSON_CreateNull());
 			value_seen(2, e);
 		}
+		if (sub & EV_LUX)
+			lux_seen(d);
 	}
 	cJSON_Delete(m);
 }
@@ -1175,6 +1316,12 @@ static cJSON *cmd_get_info(const struct touch_info *ti)
 	double age = -1;
 
 	cJSON_AddStringToObject(d, "bridge", BRIDGE_VERSION);
+	{   /* [0.3.0] what this bridge offers, for hosts that detect by capability (§10) */
+		cJSON *f = cJSON_AddArrayToObject(d, "features");
+
+		cJSON_AddItemToArray(f, cJSON_CreateString("ld_controls"));
+		cJSON_AddItemToArray(f, cJSON_CreateString("lux_event"));
+	}
 	display_type(dt, sizeof(dt));
 	cJSON_AddStringToObject(d, "display_type", dt);
 	cJSON_AddNumberToObject(t, "contacts", ti->contacts);
@@ -1433,7 +1580,7 @@ cached:
 
 /* =================================================================== channel 2 */
 
-enum { K_REFUSED, K_FREE, K_INFO, K_READ, K_SETPOWER };
+enum { K_REFUSED, K_FREE, K_INFO, K_READ, K_SETPOWER, K_LDGET, K_LDSET, K_LDRESTORE };
 
 static int classify(const char *cmd, int *ri)
 {
@@ -1452,6 +1599,12 @@ static int classify(const char *cmd, int *ri)
 		}
 	if (!strcmp(cmd, "panel.set_power"))
 		return K_SETPOWER;
+	if (!strcmp(cmd, "ld_controls.get"))
+		return K_LDGET;
+	if (!strcmp(cmd, "ld_controls.set"))
+		return K_LDSET;
+	if (!strcmp(cmd, "ld_controls.restore"))
+		return K_LDRESTORE;
 	return K_REFUSED;   /* fpga.*, ioc.*, reg.*, hub.get_trace, hub.(un)subscribe, the rest */
 }
 
@@ -1500,6 +1653,49 @@ static cJSON *read_reply(cJSON *hid, struct rd *r)
 	default:
 		return hub_err_reply(hid, "internal", "hub_down", "display-hub not reachable");
 	}
+}
+
+/* ld_controls.* (display-hub protocol.md §6.2b; §6 and §7 here). A get answers from the hub's
+ * record (no I2C on the legacy FPGA), so only an outstanding bus request holds it back. A set (at
+ * most 2 per second) and a restore (at most 1 per 10 s) are bus requests under the back-off and
+ * the in-flight rule. The host's "client" is replaced by "usb": a host cannot pose as another
+ * writer. hid is consumed. */
+static cJSON *ld_call(const cJSON *req, cJSON *hid, int kind)
+{
+	cJSON *r = cJSON_Duplicate(req, 1), *p, *rep;
+	const char *g = gate();
+	int h;
+
+	if (kind == K_LDGET) {
+		if (g && !strcmp(g, "in_flight")) {
+			cJSON_Delete(r);
+			return hub_err_reply(hid, "busy", g, "display busy");
+		}
+	} else {
+		if (!g && kind == K_LDSET && !rate_ok(ldset_t, 2))
+			g = "rate_limited";
+		if (!g && kind == K_LDRESTORE && ldrestore_at && now_ms() - ldrestore_at < LDRESTORE_MS)
+			g = "rate_limited";
+		if (g) {
+			cJSON_Delete(r);
+			return hub_err_reply(hid, "busy", g, "display busy");
+		}
+		if (kind == K_LDRESTORE)
+			ldrestore_at = now_ms();
+		p = cJSON_GetObjectItemCaseSensitive(r, "params");
+		if (!cJSON_IsObject(p)) {
+			cJSON_DeleteItemFromObjectCaseSensitive(r, "params");
+			p = cJSON_AddObjectToObject(r, "params");
+		}
+		cJSON_DeleteItemFromObjectCaseSensitive(p, "client");
+		cJSON_AddStringToObject(p, "client", "usb");
+	}
+	h = hub_call(r, 1, &rep);
+	if (h == H_DOWN)
+		return hub_err_reply(hid, "internal", "hub_down", "display-hub not reachable");
+	if (h == H_ERR)
+		note_flash_lock(cJSON_GetObjectItemCaseSensitive(rep, "error"));
+	return with_id(rep, hid);
 }
 
 static void ch2(int cfd, int seq, const char *msg)
@@ -1557,6 +1753,12 @@ static void ch2(int cfd, int seq, const char *msg)
 			res = hub_err_reply(hid, "internal", "hub_down", "display-hub not reachable");
 		else
 			res = with_id(rep, hid);
+		break;
+	}
+	case K_LDGET:
+	case K_LDSET:
+	case K_LDRESTORE: {
+		res = ld_call(req, hid, classify(cmd->valuestring, &ri));
 		break;
 	}
 	default:
@@ -1711,6 +1913,10 @@ void *ctrl_thread(void *arg)
 			hubpoll_due = t + 2000;
 			poll_hub_state();
 		}
+		if (ldsnap_due && t >= ldsnap_due && (sub & EV_LDC))
+			ld_snapshot();
+		if (ldrestore_due && t >= ldrestore_due)
+			ld_restore_after_power_on();
 		if (reread_due && t >= reread_due) {
 			reread_due = 0;
 			if (sub & EV_PANEL) {
@@ -1734,6 +1940,10 @@ void *ctrl_thread(void *arg)
 			next = min_d(next, hubpoll_due);
 		if (reread_due)
 			next = min_d(next, reread_due);
+		if (ldsnap_due && (sub & EV_LDC))
+			next = min_d(next, ldsnap_due);
+		if (ldrestore_due)
+			next = min_d(next, ldrestore_due);
 		if (hub.fd < 0)
 			next = min_d(next, hub.next_try);
 		if (als.fd < 0)
