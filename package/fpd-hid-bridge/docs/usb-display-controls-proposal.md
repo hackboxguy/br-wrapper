@@ -202,6 +202,68 @@ The hub sets it after a successful restore or a full write. While `applied` is f
 not skip unchanged values (§5.1), and `ld_controls.get` reports `"applied":false`, so a client can
 ask for a restore.
 
+#### 2.4.1 A display power loss that no transaction shows
+
+**The problem.** Every trigger above depends on the hub seeing a transaction or a panel-power
+command. Skipping unchanged values (§5.4, measure 1) means that a HAL in the steady state causes no
+transactions at all.
+
+If the display loses power while the Pi stays up, the legacy FPGA comes back at its power-up
+values. Examples:
+- the display's supply is cycled on its own;
+- the FPD-Link drops and recovers;
+- the 988 is lost and a power cycle of the display cures it.
+
+After that, `applied` is still true, every later set of the same values is skipped, and nothing
+reports it. On a write-only FPGA that is silent, and it lasts until some value changes. The
+Spartan-7 has the same exposure between its 10 s read-backs, but there the next read-back shows
+it.
+
+**Triggers that cost no I²C.** The hub clears `applied` when any of these changes since the last
+successful write or restore:
+
+| Signal | Where | What it catches | Checked |
+|---|---|---|---|
+| `link_lost_count` of the hh983 driver | `/sys/module/hh983_serializer/parameters/`, the files `link.get_status` already reads | the driver's 1 s link poll (`poll_interval_ms`, default 1000) counts one loss when the 988 stops answering over the back channel or its FPD4 lock clears. A display power loss of about a second or more shows up as one of these | the hub reads the sysfs files once a second, like a `link.get_status` without a client |
+| `link_retrain_ok_count`, `bus_reset_ok_count` | same | a re-train or a 988 port-0 bus recovery that brought the display side back; neither is proof of an FPGA reset, but both follow an event that can include one | same |
+| The driver unloaded and loaded again (`loaded` false then true, or every counter back to 0) | same | a driver reload, around which the display side may have been reset | same |
+| The flash lock released | `flock` on `/tmp/target-flash.lock`, tried non-blocking, no I²C | a firmware flash (FPGA, IOC) or the RH850's 0x0300 re-init, both of which can reset the display side | once a second, same loop |
+| IOC `uptime_ms` going backwards, or `reset_factor` changing | `ioc.get_diag`, only when a client reads it (the page's MCU card on Refresh) | a reset of the display IOC, which a display power cycle causes | when it happens to be read. `uptime_ms` and `reset_factor` are `null` on an IOC firmware without them, so this depends on the 12.3" NQ1's IOC firmware: to be checked on the rig |
+
+The once-a-second check reads files and tries a lock. That is no bus access, so the rule that the
+hub never touches the bus on its own still holds. When `applied` goes from true to false, the hub
+also sends an `ld_controls.changed` event with `"applied":false` and `"by":"hub"`. A client that
+cares (the gateway, or the HAL) can then call `ld_controls.restore`.
+
+**What still goes undetected:**
+- a display power dip shorter than the driver's 1 s poll, in which the 988 keeps or regains lock
+  between two polls;
+- a panel power cycle made by a writer that goes around the hub. Today that is the Stream Deck's
+  Display Power key (disptool); after D5 it would be only a manual disptool or i2ctransfer;
+- a reset or reconfiguration of the FPGA alone, by any path that does not hold the flash lock;
+- rigs where the driver's link poll does not run: it is the 983 + 988 mode (`config_mode` 1) only,
+  or `poll_interval_ms` set to 0.
+
+The legacy FPGA itself cannot help. Its only readable registers are the version (0x00, constant),
+the light sensor (0x0C, a continuous value) and the ID (0x10). None of them shows a restart, and
+the LD, PC and alpha registers read zeros whatever was written.
+
+**Fallback for those cases: a low-rate forced restore.**
+- The web gateway, which runs in both modes, calls `ld_controls.restore` with `"force":true` once
+  every 60 s while the record holds a value other than the power-up default.
+- On the legacy FPGA that is one 0x1E probe plus at most 4 writes per minute: about 0.08
+  transactions per second.
+- On the Spartan-7 a restore reads both switches and writes only a difference: 2 reads a minute,
+  about 0.03 per second.
+- It is skipped while the flash lock is held, and it never runs inside the post-boot window that
+  the restore at gateway start already covers.
+- The worst case is then a wrong state for up to a minute, instead of until the next change.
+- The alternative of leaving it to the HAL's own `ld_controls.restore` is rejected as the only
+  measure: the page and the Stream Deck have no HAL, and on the first display the HAL may not be
+  running at all.
+- The interval is a gateway setting (`ld_controls_refresh_s`, 0 = off). Whether 60 s is the right
+  default is **Q14**.
+
 ### 2.5 Every writer afterwards (option A)
 
 | Writer | Afterwards |
@@ -286,7 +348,7 @@ command. The page, `display-hub-ctl` and the HAL then use one contract.
   requested values that were skipped because the record already held them while `applied` was true.
 - The Spartan-7 reply carries the read-back values with `"source":"device"`.
 
-`ld_controls.restore` takes no parameters. It replies like a get, plus `written`.
+`ld_controls.restore` takes an optional `"force":true`, which writes every remembered value on the legacy FPGA even while `applied` is true (§2.4.1). It replies like a get, plus `written`.
 
 ### 3.4 Client rules, enforced in one place: the hub
 
@@ -474,7 +536,10 @@ half the unsafe case's remote reads. That is not acceptable without proof.
    rule is the device tier's (protocol.md §4).
    - A HAL that sends its full state every second costs nothing in the steady state.
    - On the legacy FPGA, skipping relies on the record being in the FPGA. That is why `applied`
-     exists (§2.4). Once a power loss is suspected, the first set writes everything.
+     exists (§2.4), with triggers that cost no I²C for a power loss no transaction shows (§2.4.1).
+     Once a power loss is suspected, the first set writes everything.
+   - What no trigger catches is covered by the gateway's forced restore once a minute (§2.4.1),
+     about 0.08 transactions per second on the legacy FPGA. That is to be added to §5.5's figures.
 2. **One bus job per set, with every value in it.** The HAL sends one `ld_controls.set` with all
    the values it wants to change, not one per control.
    - The hub runs it as one job: at most one probe and up to 4 writes.
@@ -574,9 +639,18 @@ Deck as usual). The pass criteria compare against this, not against zero.
    as soon as the gadget enumerates and keeps going through the re-init window, which is the
    window that failed before.
 2. **Soak:** 8 h continuous.
-3. **Panel power cycles over USB:** 10. Check that the restore follows, by eye on the legacy rig
-   with deliberately extreme alpha values.
-4. **Bus trace:** a 60 s kernel I²C trace at peak load (the changing-values phase). Count the hub's
+3. **Panel power cycles over USB:** 10. Check that the restore follows (see "Values in effect" in
+   §6.4 for how).
+4. **Display power alone, with the Pi up:** 10 cycles of the display's own supply, by the owner,
+   while the soak tool sends the same values every second. This is the steady state in which no
+   transaction would show the loss.
+   - Half of the cycles are at least 3 s long, which the driver's link poll should see. The time
+     from power-on until the values are back in the FPGA (an `applied:false` event, then the
+     restore) should be under 15 s.
+   - Half are as short as the supply allows, to find out whether the poll misses them. When it
+     does, the 60 s forced restore must bring the values back within 60 s.
+   - Record which trigger fired each time (hub log), and whether IOC `uptime_ms` restarted.
+5. **Bus trace:** a 60 s kernel I²C trace at peak load (the changing-values phase). Count the hub's
    transactions per second per address against §5.5.
 
 ### 6.4 What is counted, and the pass criteria
@@ -591,7 +665,30 @@ Deck as usual). The pass criteria compare against this, not against zero.
 | Reply time | the soak tool | every reply within 3 s (the bridge's bound); p99 reported |
 | Event delivery | the soak tool | every change by the HAL, the page or the Stream Deck shows as an `ld_controls` event within 2 s, with the right `by` |
 | Hub transactions per second | the 60 s trace | within §5.5 |
-| Values in effect | the Spartan-7 read-back vs the record; on the legacy FPGA visual checks after restores | no mismatch |
+| Values in effect | the Spartan-7 read-back vs the record; on the legacy FPGA, a visual check after each restore and power cycle (below) | no mismatch |
+| Power losses caught (§6.3 step 4) | hub log, events | each loss of 3 s or more is followed by `applied:false` and a restore within 15 s; every loss is corrected within 60 s |
+
+**Making a wrong state obvious on the legacy FPGA.** The FPGA's registers cannot be read, so the
+check is by eye, and the record is chosen so that the power-up state looks clearly different from
+it. The power-up state is LD on, PC on at 0x0070, alpha 1 0x20 and alpha 2 0x40.
+
+- **Record under test:** LD off, PC off, alpha 1 0x80, alpha 2 0xB0. These are the far ends of the
+  vendor's recommended ranges.
+- **Test picture,** shown by the PC source: a small white square on a black background, and a
+  grey ramp.
+  - With LD on (the power-up state), the backlight dims zone by zone: the black around the square
+    is darker, with a visible halo.
+  - With LD off, the black is uniformly raised.
+  - That difference is visible from across the bench, and in a photo from the rig's camera taken
+    at the same exposure each time.
+  - The alpha and PC differences are subtler and are not relied on alone.
+- **A second record**, LD on with PC on at 0x01FF, checks the PC path against the power-up 0x0070
+  on the grey ramp.
+- **Confirming that the display restarted:** none of the legacy FPGA's readable registers can show
+  a restart. The version at 0x00 is constant and the light sensor at 0x0C is a continuous value.
+  - The confirmation comes from outside the FPGA: IOC `uptime_ms` through `ioc.get_diag`, if the
+    12.3" NQ1's IOC firmware has it; otherwise the driver's `link_lost_count` and the hub log.
+  - A rig camera photo before and after each cycle is the record of what was in effect.
 
 ---
 
@@ -661,8 +758,13 @@ Each has a recommended answer.
 11. **Q11. The soak's scale:** *Recommended:* 20 cold boots and 8 h per rig, and the pass criteria
     of §6.4: zero back-channel losses, everything else not worse than the baseline.
 12. **Q12. The 12.3" NQ1 is the first display (decided).** *Recommended:* run the soak on the exact
-    unit and 983 board that go to the Android team. A swap afterwards repeats §6.3 steps 1 and 4.
+    unit and 983 board that go to the Android team. A swap afterwards repeats §6.3 steps 1, 4 and 5.
 13. **Q13. The 12.3" rig's nits before calibration:** if the check in §4.1 confirms that it reports
     nits from the shipped reference table, should the HAL be allowed to use them as an estimate?
     *Recommended:* only for display, never for `set_absolute_brightness`, until the owner's
     i1 Display Pro calibration is in and `calibration_source` says `measured`.
+14. **Q14. The forced restore for power losses no signal shows (§2.4.1):** *Recommended:* the
+    gateway calls it every 60 s while the record differs from the power-up defaults, about 0.08
+    transactions per second on the legacy FPGA. Lengthen the interval if the soak (§6.3 step 4)
+    shows that the free triggers catch every loss that matters; shorten it if a minute of wrong
+    picture is too long for the Dolby team.
