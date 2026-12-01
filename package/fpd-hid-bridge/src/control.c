@@ -1087,10 +1087,20 @@ static void poll_als(void)
 
 		if (cJSON_IsNumber(b)) {
 			cJSON *e = cJSON_CreateObject();
+			const cJSON *cal = cJSON_GetObjectItemCaseSensitive(d, "calibrated");
+			const cJSON *src = cJSON_GetObjectItemCaseSensitive(d, "calibration_source");
 
 			cJSON_AddNumberToObject(e, "percent", b->valuedouble);
 			if (cJSON_IsNumber(n))
 				cJSON_AddNumberToObject(e, "nits", n->valuedouble);
+			/* [0.3.0] whether nits can be trusted (§11.6): only calibration_source "measured"
+			 * is this unit's calibration. Passed on when als-dimmer sends them. */
+			if (cJSON_IsBool(cal))
+				cJSON_AddBoolToObject(e, "calibrated", cJSON_IsTrue(cal));
+			if (cJSON_IsString(src))
+				cJSON_AddStringToObject(e, "calibration_source", src->valuestring);
+			else if (cJSON_IsNull(src))
+				cJSON_AddNullToObject(e, "calibration_source");
 			value_seen(0, e);
 		}
 		if (cJSON_IsString(md)) {

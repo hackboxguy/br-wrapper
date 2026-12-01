@@ -338,7 +338,7 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
 
   | Event | `data` | Source |
   |---|---|---|
-  | `brightness` | `{"percent":42,"nits":512.3}` (`nits` when calibrated) | als-dimmer `get_status`, polled 1 Hz while subscribed |
+  | `brightness` | `{"percent":42,"nits":512.3,"calibrated":true,"calibration_source":"measured"}` (`nits` when calibrated; **[0.3.0]** `calibrated` and `calibration_source` when als-dimmer reports them, §11.6) | als-dimmer `get_status`, polled 1 Hz while subscribed |
   | `mode` | `{"mode":"auto"\|"manual"\|"manual_temporary"}` | same poll |
   | `privacy` | `{"level":0,"film":false}` | same poll |
   | `panel_power` | `{"on":true}` | the bridge's own `panel.get_power` reads (channels 0 and 2, a real read 1 s after any `panel_power` / `panel.set_power` it handled, and one at subscribing, cached ≥ 2 s), plus the `panel_power` entry of hub `display.get_state` (no I²C), which display-hub names from `dc825f8` on (IOC 0x0100, filled by any client's `panel.get_power` and `panel.set_power`'s read-back). With an older hub, other clients' reads do not show |
@@ -541,11 +541,11 @@ Subscribe once after every open (and again after a `bridge` `started` event, §8
 
 | Request | Reply | Without a nits table |
 |---|---|---|
-| `{"version":"1.0","command":"get_status"}` | `data`: `brightness` (percent), `mode` (`auto` / `manual` / `manual_temporary`), `lux`, `calibrated`, `nits`, ... | `calibrated:false`, `nits:null` |
+| `{"version":"1.0","command":"get_status"}` | `data`: `brightness` (percent), `mode` (`auto` / `manual` / `manual_temporary`), `lux`, `lux_age_ms`, `calibrated`, `calibration_source`, `nits`, ... | `calibrated:false`, `calibration_source:null`, `nits:null` |
 | `{"version":"1.0","command":"set_brightness","params":{"brightness":40}}` | success | works the same |
-| `{"version":"1.0","command":"get_absolute_brightness"}` | `data`: `brightness_pct`, `calibrated`, `nits` | `calibrated:false`, `nits:null`, status `success` |
+| `{"version":"1.0","command":"get_absolute_brightness"}` | `data`: `brightness_pct`, `calibrated`, `calibration_source`, `nits` | `calibrated:false`, `calibration_source:null`, `nits:null`, status `success` |
 | `{"version":"1.0","command":"set_absolute_brightness","params":{"nits":300}}` | `data`: `brightness_pct`, `target_nits`, `actual_nits`, `clamped` (outside the table's range) | `{"status":"error","message":"Calibration table not loaded; ...","data":{"error_code":"CALIBRATION_NOT_LOADED"}}`, nothing changes |
-| `{"version":"1.0","command":"get_calibration_info"}` | `data`: `calibrated`, `min_nits`, `max_nits`, `label`, `output_type`, `row_count`, thermal fields | `calibrated:false`, `min_nits`/`max_nits` `null`, `row_count` 0 |
+| `{"version":"1.0","command":"get_calibration_info"}` | `data`: `calibrated`, `min_nits`, `max_nits`, `label`, `output_type`, `row_count`, `calibration_source`, `calibration_unit`, `calibration_timestamp`, thermal fields (with `thermal_source`, `thermal_unit`, `thermal_timestamp`) | `calibrated:false`, `min_nits`/`max_nits` `null`, `row_count` 0, `calibration_*` `null` |
 
 - als-dimmer's own errors carry `data.error_code`; only the bridge's errors carry `code` (§5).
 - **Writes are at most 10 per second** (§7); `get_*` cause no I²C.
@@ -553,15 +553,27 @@ Subscribe once after every open (and again after a `bridge` `started` event, §8
   `manual_temporary` and goes back to `auto` after `auto_resume_timeout_sec` (60 s in the shipped
   configs). A host that owns brightness sends `set_mode` `manual` once.
 - **Whether nits can be trusted.** `calibrated:true` means a nits table is loaded, not that it was
-  measured on this unit: the image ships reference tables (on the 12.3" NQ1 one swept on another
-  unit, 5-15 % per-unit variation). Until als-dimmer reports where its table came from
-  (`calibration_source`, proposal §4.1, not yet implemented), use nits for display only and drive
-  brightness in percent, unless the rig's owner says the unit was calibrated.
+  measured on this unit. `calibration_source` says where it came from:
+  - `measured`: swept on this unit (the Pi's Brightness Calibration with a colorimeter;
+    `calibration_unit` names the unit by its display IOC's short chip serial). Trust `nits` and
+    use `set_absolute_brightness`.
+  - `reference`: a table shipped with the image, swept on another unit of the type (5-15 %
+    per-unit variation; the 12.3" NQ1 rig has one until it is calibrated). Show nits as an
+    estimate at most; drive brightness in percent.
+  - `unknown`: a table written before provenance existed (a copy already on the device). Treat
+    as `reference`.
+  - `null` / absent: no table (`calibrated:false`), or an als-dimmer before provenance (treat as
+    `unknown`).
+
+  The `brightness` event (§8) carries `calibrated` and `calibration_source`, so a host sees the
+  change when the owner calibrates (als-dimmer restarts with the new table). The thermal table's
+  `thermal_source` follows the same rule; it corrects nits for the backlight temperature.
 - **Lux in manual mode on the 12.3" NQ1.** Its als-dimmer config does not read the sensor in manual
-  mode, so `get_status`'s `lux` stays at its last auto-mode value. The `lux` event switches to the
-  hub's `als.read` when als-dimmer reports the age of its lux (`lux_age_ms`, not yet implemented);
-  until then a host in manual mode on that display reads lux with channel 2
-  `{"v":1,"id":N,"cmd":"als.read"}` (cached ≥ 2 s, §7).
+  mode, so `get_status`'s `lux` stays at its last auto-mode value and `lux_age_ms` (the age of the
+  last valid read) grows. The `lux` event then switches to the hub's `als.read` under the 2 s floor
+  by itself (about one transaction per second, only then). A host that reads `get_status` instead
+  of the event checks `lux_age_ms` itself. (An als-dimmer without `lux_age_ms` gives no such sign:
+  then read lux with channel 2 `{"v":1,"id":N,"cmd":"als.read"}`, cached ≥ 2 s, §7.)
 
 ### 11.7 A 1 Hz loop
 

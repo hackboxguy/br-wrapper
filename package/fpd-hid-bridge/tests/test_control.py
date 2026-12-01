@@ -617,6 +617,19 @@ class LdControls(Base):
         self.assertEqual([e for e in b.events if e["event"] == "lux"], [])
         self.assertEqual(self.hub.count("als.read"), 0, "no hub read while als-dimmer's lux is live")
 
+    def test_brightness_event_says_whether_nits_are_trustworthy(self):
+        st = self.als.replies["get_status"]
+        st.update(calibrated=True, calibration_source="reference")
+        b = self.start()
+        b.call(3, {"subscribe": ["brightness"]})
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "brightness" for e in ev)))
+        self.assertEqual([e["data"] for e in b.events if e["event"] == "brightness"],
+                         [{"percent": 3, "nits": 45.77, "calibrated": True, "calibration_source": "reference"}])
+        b.events.clear()
+        st["calibration_source"] = "measured"            # the owner's calibration replaced the table
+        self.assertTrue(b.wait_events(2.5, lambda ev: any(e["event"] == "brightness" for e in ev)))
+        self.assertEqual([e["data"]["calibration_source"] for e in b.events if e["event"] == "brightness"], ["measured"])
+
     def test_lux_falls_back_to_the_hub_when_stale(self):
         self.als.replies["get_status"]["lux"] = 9.0
         self.als.replies["get_status"]["lux_age_ms"] = 60000   # manual mode with minimal_i2c
