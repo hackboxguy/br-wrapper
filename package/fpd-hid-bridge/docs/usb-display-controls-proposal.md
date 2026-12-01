@@ -663,6 +663,11 @@ Deck as usual). The pass criteria compare against this, not against zero.
    - **Watch for flicker from the 60 s forced restore** on the legacy FPGA, which rewrites
      unchanged values. If the vendor FPGA glitches visibly on a rewrite of LD or PC, the interval
      or the set of registers that the forced restore rewrites has to change.
+     **Done on the 12.3" NQ1 (2026-12-01): no flicker.** The rig's camera at fixed exposure
+     (640x480, 30 fps, 12 s), two forced restores of the unchanged record at about 4 s and 8 s:
+     the centre patch's frame luminance stayed flat within 0.2 of 140, with no single-frame dip.
+     Control with the same method: `ld:false`, then `ld:true,pc:true` gave a step from 140 to about
+     153-162 and back, so the method sees a real change.
 5. **Bus trace:** a 60 s kernel I²C trace at peak load (the changing-values phase). Count the hub's
    transactions per second per address against §5.5.
 
