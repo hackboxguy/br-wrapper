@@ -662,7 +662,7 @@ Deck as usual). The pass criteria compare against this, not against zero.
 |---|---|---|
 | Back-channel losses (`988 unreachable over the back channel`) | journal, every boot and the soak | **0** on all 20 boots and the 8 h, per rig |
 | `link_lost_count`, `link_retrain_count`, `bus_wedge_count`, `bus_reset_count` | `link_status` over USB, start and end | no increase beyond the baseline run |
-| I²C errors | hub `hub.get_info` `bus.main.errors` / `errors_by_addr` | not above the baseline rate |
+| I²C errors | hub `hub.get_info` `bus.main.errors` / `errors_by_addr` | not above the baseline rate. The 0x1E guard read before every legacy write fails by design; the hub counts it in `expected_absent` (by address), not in `errors`, and the soak reports it apart: one per legacy write job, nothing else (decided 2026-12-01, display-hub `f87291f`) |
 | Touch gaps | the PC's touch frame counter during the soak (the existing §7.1 check) | no gap attributable to the control channel |
 | Busy replies, by reason | the soak tool | `flash_lock` / `backoff` only inside the re-init window; no `in_flight`; `rate_limited` only in a deliberate over-limit test |
 | Reply time | the soak tool | every reply within 3 s (the bridge's bound); p99 reported |
