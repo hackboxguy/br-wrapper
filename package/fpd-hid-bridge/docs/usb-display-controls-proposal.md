@@ -239,7 +239,11 @@ Checked on the 12.3" NQ1 (2026-12-01): the driver runs `config_mode` 1 with `pol
 1000, and the three counters exist. The flash lock is looked up in `/proc/locks` (never taken: the
 web firmware runner takes it with `flock -n`); on the rigs' overlay root `/proc/locks` names the
 upper layer's device, so the inode alone is matched there (display-hub `e5fb1eb`). The guard's
-0x1E NACK on the NQ1 is EIO, the same errno as a transient I/O error on that path.
+0x1E NACK on the NQ1 is EIO, the same errno as a transient I/O error on that path. So the guard
+was hardened instead of narrowed (decided 2026-12-01, display-hub feature/ld-controls): the job
+that probes the FPGA type does the guard read as well (two 0x1E reads before the first legacy
+write of a hub run), and once 0x1E has answered in a hub run every legacy write is refused without
+I²C until the hub restarts. A second guard read in every job was judged not worth its cost.
 
 **What still goes undetected:**
 - a display power dip shorter than the driver's 1 s poll, in which the 988 keeps or regains lock
