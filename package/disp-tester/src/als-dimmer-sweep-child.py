@@ -30,6 +30,34 @@ import time
 
 
 DEFAULT_ALS_SOCKET = "/tmp/als-dimmer.sock"
+DEFAULT_HUB_CTL = "/home/pi/display-hub/bin/display-hub-ctl"
+DEFAULT_DISPTOOL = "/home/pi/micropanel/bin/disptool"
+
+
+def unit_serial(hub_ctl, disptool):
+    """The display IOC's short chip serial (XXXX-XXXX-XXXXX), for the table's '# unit=' line:
+    display-hub board.get_identity (read once per hub run, then cached), else disptool chipid as
+    the D65 calibration does. Empty when neither answers."""
+    pat = re.compile(r"^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{5}$")
+    if os.access(hub_ctl, os.X_OK):
+        try:
+            out = subprocess.run([hub_ctl, "--compact", "--timeout=5000", "board.get_identity"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            short = ((json.loads(out).get("data") or {}).get("ioc") or {}).get("short") or ""
+            if pat.match(short):
+                return short
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            pass
+    if os.access(disptool, os.X_OK):
+        try:
+            out = subprocess.run([disptool, "--autotestformat", "--command", "chipid", "--device=ioc"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            m = re.search(r"^Short\s*:\s*([0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{5})", out, re.MULTILINE)
+            if m:
+                return m.group(1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
 DEFAULT_DISP_HOST = os.environ.get("DISP_TESTER_HOST", "127.0.0.1")
 DEFAULT_DISP_PORT = int(os.environ.get("DISP_TESTER_PORT", "8082"))
 DEFAULT_ALS_CONFIG = "/home/pi/als-dimmer/etc/als-dimmer/config.json"
@@ -296,6 +324,12 @@ class CsvRecorder:
         self.file.write("# script=als-dimmer-sweep-child.py\n")
         if self.args.label:
             self.file.write(f"# label={self.args.label}\n")
+        # Measured on this unit: als-dimmer reports it as calibration_source "measured", the only
+        # source whose nits a host (the Android HAL) may trust for this display.
+        self.file.write("# provenance=measured\n")
+        unit = self.args.unit if self.args.unit != "auto" else unit_serial(self.args.hub_ctl, self.args.disptool)
+        if unit:
+            self.file.write(f"# unit={unit}\n")
         self.file.write(f"# output_type={self.output_type}\n")
         self.file.write(f"# timestamp={datetime.datetime.now().astimezone().isoformat()}\n")
         self.file.write(
@@ -1038,6 +1072,11 @@ def parse_args():
                         help="Require an initial bright reading before starting the sweep.")
     parser.add_argument("--placement-min-nits", type=float, default=250.0,
                         help="Minimum initial white-screen reading required before sweep starts.")
+    parser.add_argument("--unit", default="auto",
+                        help="The unit measured, written as '# unit=' (auto: the display IOC's short chip serial "
+                             "from display-hub, else disptool; empty: none).")
+    parser.add_argument("--hub-ctl", default=DEFAULT_HUB_CTL, help="display-hub-ctl, for --unit auto.")
+    parser.add_argument("--disptool", default=DEFAULT_DISPTOOL, help="disptool, for --unit auto.")
     parser.add_argument("--placement-brightness", type=int, default=100,
                         help="Brightness percent used for the placement check.")
     parser.add_argument("--placement-settle-seconds", type=float, default=3.0,

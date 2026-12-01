@@ -90,8 +90,11 @@ The contract, with every field and error, is `docs/hid-control-protocol.md`. In 
   Writes are limited to 10 per second, `get_ld_status` to one real call per 2 s.
 - **Channel 2, display-hub**: hub protocol v1 requests under the bridge's allowlist (no `fpga.*`,
   `ioc.*`, `reg.*`, `hub.get_trace`, `hub.subscribe`), with the bridge's own ids towards the hub.
+  Since 0.3.0 also `ld_controls.get` / `.set` / `.restore`: LD, PC and alpha for a host HAL, over
+  display-hub's one record, with `client` forced to `"usb"`; and a restore after a panel power-on
+  the bridge made (`docs/hid-control-protocol.md` §11).
 - **Channel 3, events**: `{"subscribe":[...]}` for `brightness`, `mode`, `privacy`,
-  `panel_power`, `device`; events arrive with `seq` 0. At start-up the bridge sends one unsolicited
+  `panel_power`, `device`, and since 0.3.0 `ld_controls` and `lux`; events arrive with `seq` 0. At start-up the bridge sends one unsolicited
   `bridge` / `started` event, so a host whose node stayed open across a bridge restart
   subscribes again (`fpd-ctl events` does).
 

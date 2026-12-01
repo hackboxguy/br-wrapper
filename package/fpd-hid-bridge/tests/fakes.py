@@ -14,7 +14,15 @@ import time
 
 I2C_CMDS = {"als.read", "thermal.read", "ld.get", "privacy_film.get", "privacy_light.get",
             "panel.get_power", "panel.set_power", "display.get_info", "fpga.read", "fpga.write",
-            "ioc.read", "ioc.write", "reg.read", "reg.write"}
+            "ioc.read", "ioc.write", "reg.read", "reg.write", "ld_controls.set", "ld_controls.restore"}
+
+# display-hub ld_controls.* on the 12.3" NQ1 (legacy FPGA), protocol.md §6.2b
+LD_SNAPSHOT = {"fpga": "legacy", "applied": True, "revision": 3,
+               "controls": {"ld": {"value": True, "source": "remembered", "age_s": 12.0},
+                            "pc": {"value": True, "source": "remembered", "age_s": 12.0},
+                            "pc_strength": {"value": 160, "source": "remembered", "age_s": 12.0},
+                            "alpha1": {"value": 32, "source": "default"},
+                            "alpha2": {"value": 96, "source": "remembered", "age_s": 3.5}}}
 
 INFO = {"display_type": "12.3", "panel": {"width_px": 1920, "height_px": 720, "width_mm": 292, "height_mm": 110},
         "fpga": {"slave": "new", "release_id": [17, 22, 0, 139], "image_version": 139, "image_version_hex": "0x8B",
@@ -41,6 +49,9 @@ HUB_DEFAULTS = {
     "panel.get_power": {"on": True, "raw": 1},
     "hub.subscribe": {"events": ["device.state", "fpga.reconfigured"]},
     "hub.unsubscribe": {"events": []},
+    "ld_controls.get": LD_SNAPSHOT,
+    "ld_controls.set": dict(LD_SNAPSHOT, written={"alpha1": 48}, unchanged=[], requested={"alpha1": 48}),
+    "ld_controls.restore": dict(LD_SNAPSHOT, written={}),
 }
 
 ALS_DEFAULTS = {
@@ -134,6 +145,7 @@ class FakeHub(_Server):
         self.flash_lock = False
         self.events_before = []   # events sent before the next reply
         self.info_age_ms = 0
+        self.on_request = {}      # cmd -> fn(req), called before the reply (e.g. to push events)
 
     def push_events(self, events):
         with self.lock:
@@ -143,6 +155,8 @@ class FakeHub(_Server):
         cmd = req.get("cmd")
         self.calls.append(cmd)
         self.requests.append(req)
+        if cmd in self.on_request:
+            self.on_request[cmd](req)
         out = [dict(v=1, **e) for e in self.events_before]
         self.events_before = []
         rid = req.get("id")

@@ -7,7 +7,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-#define BRIDGE_VERSION "0.2.0"
+#define BRIDGE_VERSION "0.3.0"
 
 struct opts {
 	const char *touch_name;
