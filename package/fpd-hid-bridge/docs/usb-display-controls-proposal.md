@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposal, for the owner's decision. No code yet |
+| Status | **Approved by the owner, 2026-12-01**: every recommended answer of §1 (D1-D8) and §8 (Q1-Q14) is decided as recommended. Implementation on `feature/ld-controls` branches, in the order of §7 |
 | Date | 2026-12-01 |
 | Scope | Local dimming (LD) on/off, pixel compensation (PC) on/off and strength, alpha 1, alpha 2, plus the brightness and lux that already work, for a vendor HAL on an Android board that is the USB host and the DP source |
 | Load target | Each of these read and written once per second, sustained (the owner's worst case) |
@@ -57,10 +57,10 @@ the soak in §6 before the HAL depends on it.
 4. **Brightness:** both the relative percent and the absolute nits are exposed over HID, and the HAL
    must be able to tell whether the nits can be trusted (§4.1).
 
-**Decisions still open** (each is argued further down; the open questions in §8 have the
-details):
+**Decided with the approval (2026-12-01):** the owner took every recommendation below and every
+recommended answer in §8. The reasoning stays further down.
 
-| # | Decision | Recommended |
+| # | Decision | Decided |
 |---|---|---|
 | D1 | Who owns the record and the restore | display-hub (§2.3, option A) |
 | D2 | How a restore is triggered | By clients, through `ld_controls.restore`; the hub does not trigger it by itself (§2.4) |
@@ -650,6 +650,9 @@ Deck as usual). The pass criteria compare against this, not against zero.
    - Half are as short as the supply allows, to find out whether the poll misses them. When it
      does, the 60 s forced restore must bring the values back within 60 s.
    - Record which trigger fired each time (hub log), and whether IOC `uptime_ms` restarted.
+   - **Watch for flicker from the 60 s forced restore** on the legacy FPGA, which rewrites
+     unchanged values. If the vendor FPGA glitches visibly on a rewrite of LD or PC, the interval
+     or the set of registers that the forced restore rewrites has to change.
 5. **Bus trace:** a 60 s kernel I²C trace at peak load (the changing-values phase). Count the hub's
    transactions per second per address against §5.5.
 
@@ -725,9 +728,10 @@ The order matters: the hub first, then the gateway, so that there is never a sec
 
 ---
 
-## 8. Open questions for the owner
+## 8. Questions the owner decided
 
-Each has a recommended answer.
+All decided on 2026-12-01 as recommended. They are kept with their reasoning for the
+implementation.
 
 1. **Q1. Who owns the record?** *Recommended:* display-hub (§2.3 A).
 2. **Q2. Should the hub ever trigger a restore by itself** (on a panel off-to-on it observes, or
