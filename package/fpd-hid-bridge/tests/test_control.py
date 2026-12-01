@@ -648,6 +648,28 @@ class LdControls(Base):
         self.assertEqual(self.hub.count("panel.get_power"), 0)
         self.assertFalse([e for e in b.events if e["event"] == "panel_power"])
 
+    def test_lux_from_the_hub_before_als_dimmers_first_read(self):
+        """The NQ1 rig: als-dimmer started in manual mode never read the sensor; get_status said lux
+        0.0 (null from als-dimmer 3b58f8e on) with lux_age_ms null, and the bridge sent 0 as valid.
+        A null age means no reading: the hub's als.read instead; no event when that fails too."""
+        for lux in (0.0, None):
+            with self.subTest(lux=lux):
+                self.als.replies["get_status"]["lux"] = lux
+                self.als.replies["get_status"]["lux_age_ms"] = None
+                self.hub.replies["als.read"] = {"lux": 291.92, "raw": [0, 0, 0, 178], "valid": True}
+                b = self.start()
+                b.call(3, {"subscribe": ["lux"]})
+                self.assertTrue(b.wait_events(2.5, lambda ev: any(e["event"] == "lux" for e in ev)))
+                self.assertEqual([e["data"]["lux"] for e in b.events if e["event"] == "lux"], [291.92])
+                b.stop()
+                self.b = None
+        # no reading anywhere: no event
+        self.hub.errors["als.read"] = {"code": "io_error", "errno": 121, "device": "fpga_legacy", "message": "x"}
+        b = self.start()
+        b.call(3, {"subscribe": ["lux"]})
+        b.wait_events(2.5)
+        self.assertEqual([e for e in b.events if e["event"] == "lux"], [])
+
     def test_lux_falls_back_to_the_hub_when_stale(self):
         self.als.replies["get_status"]["lux"] = 9.0
         self.als.replies["get_status"]["lux_age_ms"] = 60000   # manual mode with minimal_i2c

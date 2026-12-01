@@ -346,7 +346,7 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `bridge` | `{"started":true}` | the bridge's start-up, sent unsubscribed (see above) |
   | `overflow` | `{"dropped":N}` | the bridge's event queue (32) overflowed; the host should re-read state |
   | `ld_controls` **[0.3.0]** | as hub `ld_controls.get`'s `data` (§11.3), plus `"by"`: the writer (`"usb"`, `"web"`, `"streamdeck"`, `"shared_file"` for the Stream Deck or a Qt app through the shared file, `"device"` for a Spartan-7 read that differs, `"hub"` when `applied` is cleared, `"snapshot"` for the first event after subscribing) and, when `applied` was cleared, `"reason"` | the hub's `ld_controls.changed`, which the bridge subscribes to while the host has `ld_controls` subscribed; the snapshot is one `ld_controls.get`. No polling, no I²C |
-  | `lux` **[0.3.0]** | `{"lux":412.5, "valid":true, "age_s":0.4}` (`age_s` when known; `valid` false for als-dimmer's -1) | als-dimmer `get_status`'s `lux`, in the same 1 Hz poll as `brightness` (no I²C of its own). When `get_status` carries `lux_age_ms` above 2000 (als-dimmer not reading the sensor: manual mode with `minimal_i2c`, the 12.3" NQ1), the hub's `als.read` under the 2 s floor instead. Sent when it moved by more than 1 lux or 2 % since the last one sent, and at least every 10 s |
+  | `lux` **[0.3.0]** | `{"lux":412.5, "valid":true, "age_s":0.4}` (`age_s` when known; `valid` false for als-dimmer's -1) | als-dimmer `get_status`'s `lux`, in the same 1 Hz poll as `brightness` (no I²C of its own). When `get_status` carries `lux_age_ms` above 2000 or `null` (als-dimmer not reading the sensor: manual mode with `minimal_i2c`, the 12.3" NQ1; `null`: no valid read since it started, its `lux` is then `null` or 0, not a reading), the hub's `als.read` under the 2 s floor instead; no event when that fails too. Sent when it moved by more than 1 lux or 2 % since the last one sent, and at least every 10 s |
 
   Example: `{"event":"brightness","data":{"percent":42,"nits":512.3}}`.
 - **A display without an IOC [0.3.0]** (the 12.3" NQ1): once the hub reports `ioc` absent, the
@@ -579,9 +579,11 @@ Subscribe once after every open (and again after a `bridge` `started` event, §8
   `thermal_source` follows the same rule; it corrects nits for the backlight temperature.
 - **Lux in manual mode on the 12.3" NQ1.** Its als-dimmer config does not read the sensor in manual
   mode, so `get_status`'s `lux` stays at its last auto-mode value and `lux_age_ms` (the age of the
-  last valid read) grows. The `lux` event then switches to the hub's `als.read` under the 2 s floor
-  by itself (about one transaction per second, only then). A host that reads `get_status` instead
-  of the event checks `lux_age_ms` itself. (An als-dimmer without `lux_age_ms` gives no such sign:
+  last valid read) grows. Started in manual mode it has never read the sensor: `lux_age_ms` is
+  `null` and `lux` is `null` (0.0 from an als-dimmer before `3b58f8e`): no reading, never a
+  real 0. The `lux` event then switches to the hub's `als.read` under the 2 s floor by itself
+  (about one transaction per second, only then), and sends nothing when that fails too. A host
+  that reads `get_status` instead of the event treats a `null` or large `lux_age_ms` as stale. (An als-dimmer without `lux_age_ms` gives no such sign:
   then read lux with channel 2 `{"v":1,"id":N,"cmd":"als.read"}`, cached ≥ 2 s, §7.)
 
 ### 11.7 A 1 Hz loop

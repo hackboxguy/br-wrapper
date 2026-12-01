@@ -993,22 +993,20 @@ static void ev_started(int cfd)
 }
 
 /* The lux event (§8): from get_status's lux (no I2C of its own). When als-dimmer says its lux is
- * older than 2 s (lux_age_ms: manual mode with minimal_i2c, the 12.3" NQ1), the hub's als.read
- * under the 2 s channel-2 floor instead. Sent when it moved by more than 1 lux or 2 %, at most
- * once per poll (1 s), and at least every 10 s. */
+ * stale, the hub's als.read under the 2 s channel-2 floor instead: lux_age_ms above 2 s (manual
+ * mode with minimal_i2c, the 12.3" NQ1), or null (no valid read since it started: it may report
+ * lux 0.0 or null then, never a reading; NQ1 rig, 2026-12-01). Without the field (an older
+ * als-dimmer) its lux as it is. No event when there is no reading at all. Sent when it moved by
+ * more than 1 lux or 2 %, at most once per poll (1 s), and at least every 10 s. */
 static void lux_seen(const cJSON *d)
 {
 	const cJSON *lx = cJSON_GetObjectItemCaseSensitive(d, "lux");
 	const cJSON *la = cJSON_GetObjectItemCaseSensitive(d, "lux_age_ms");
-	double lux, age_s = -1, t = now_ms(), step;
+	double lux = 0, age_s = -1, t = now_ms(), step;
+	int have = 0;
 	cJSON *e;
 
-	if (!cJSON_IsNumber(lx))
-		return;
-	lux = lx->valuedouble;
-	if (cJSON_IsNumber(la))
-		age_s = la->valuedouble / 1000.0;
-	if (age_s > 2.0) {
+	if (la && (cJSON_IsNull(la) || (cJSON_IsNumber(la) && la->valuedouble > 2000))) {
 		struct rd r;
 
 		cached_read(&read_c[R_ALS], READ_FLOOR_MS, &r);
@@ -1019,11 +1017,19 @@ static void lux_seen(const cJSON *d)
 			if (cJSON_IsNumber(hl) && !cJSON_IsFalse(hv)) {
 				lux = hl->valuedouble;
 				age_s = r.age_s;
+				have = 1;
 			}
 		}
 		cJSON_Delete(r.data);
 		cJSON_Delete(r.err);
+	} else if (cJSON_IsNumber(lx)) {
+		lux = lx->valuedouble;
+		if (cJSON_IsNumber(la))
+			age_s = la->valuedouble / 1000.0;
+		have = 1;
 	}
+	if (!have)
+		return;   /* no reading: no event, rather than a made-up one */
 	step = lux_sent > 0 ? lux_sent * 0.02 : 0;
 	if (step < 1.0)
 		step = 1.0;
