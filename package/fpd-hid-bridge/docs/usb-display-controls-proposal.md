@@ -228,12 +228,18 @@ successful write or restore:
 | `link_retrain_ok_count`, `bus_reset_ok_count` | same | a re-train or a 988 port-0 bus recovery that brought the display side back; neither is proof of an FPGA reset, but both follow an event that can include one | same |
 | The driver unloaded and loaded again (`loaded` false then true, or every counter back to 0) | same | a driver reload, around which the display side may have been reset | same |
 | The flash lock released | `flock` on `/tmp/target-flash.lock`, tried non-blocking, no I²C | a firmware flash (FPGA, IOC) or the RH850's 0x0300 re-init, both of which can reset the display side | once a second, same loop |
-| IOC `uptime_ms` going backwards, or `reset_factor` changing | `ioc.get_diag`, only when a client reads it (the page's MCU card on Refresh) | a reset of the display IOC, which a display power cycle causes | when it happens to be read. `uptime_ms` and `reset_factor` are `null` on an IOC firmware without them, so this depends on the 12.3" NQ1's IOC firmware: to be checked on the rig |
+| IOC `uptime_ms` going backwards, or `reset_factor` changing | `ioc.get_diag`, only when a client reads it (the page's MCU card on Refresh) | a reset of the display IOC, which a display power cycle causes | when it happens to be read. **Not on the 12.3" NQ1**: there `ioc.get_diag` answers `io_error` (0x66, EIO; rig, 2026-12-01), so on the first display only the driver's counters, the flash lock and the forced restore cover a power loss |
 
 The once-a-second check reads files and tries a lock. That is no bus access, so the rule that the
 hub never touches the bus on its own still holds. When `applied` goes from true to false, the hub
 also sends an `ld_controls.changed` event with `"applied":false` and `"by":"hub"`. A client that
 cares (the gateway, or the HAL) can then call `ld_controls.restore`.
+
+Checked on the 12.3" NQ1 (2026-12-01): the driver runs `config_mode` 1 with `poll_interval_ms`
+1000, and the three counters exist. The flash lock is looked up in `/proc/locks` (never taken: the
+web firmware runner takes it with `flock -n`); on the rigs' overlay root `/proc/locks` names the
+upper layer's device, so the inode alone is matched there (display-hub `e5fb1eb`). The guard's
+0x1E NACK on the NQ1 is EIO, the same errno as a transient I/O error on that path.
 
 **What still goes undetected:**
 - a display power dip shorter than the driver's 1 s poll, in which the 988 keeps or regains lock
