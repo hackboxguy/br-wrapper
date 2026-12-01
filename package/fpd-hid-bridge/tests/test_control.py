@@ -38,9 +38,13 @@ def setUpModule():
 class Bridge:
     """One bridge process and the host end of its control node."""
 
-    def __init__(self, tmp, hub_path, als_path, extra=(), env_extra=None):
+    def __init__(self, tmp, hub_path, als_path, extra=(), env_extra=None, hidg_like=False):
         self.tmp = tmp
         self.host, dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        if hidg_like:
+            # f_hid holds one report until the host's next interrupt poll: with the smallest
+            # send buffer the bridge's end blocks after about two unread reports.
+            dev.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)
         self.openlog = os.path.join(tmp, "openlog")
         self.errlog = os.path.join(tmp, "stderr")
         env = dict(os.environ)
@@ -194,8 +198,8 @@ class Base(unittest.TestCase):
         self.als = FakeAls(self.als_path) if self.als_up else None
         self.b = None
 
-    def start(self, extra=(), env_extra=None):
-        self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra, env_extra)
+    def start(self, extra=(), env_extra=None, hidg_like=False):
+        self.b = Bridge(self.tmp, self.hub_path, self.als_path, extra, env_extra, hidg_like)
         time.sleep(0.3)
         # the unsolicited start-up message comes first (§8); tests see the stream after it
         m = self.b.recv_msg(2.0)
@@ -630,6 +634,20 @@ class LdControls(Base):
         self.assertTrue(b.wait_events(2.5, lambda ev: any(e["event"] == "brightness" for e in ev)))
         self.assertEqual([e["data"]["calibration_source"] for e in b.events if e["event"] == "brightness"], ["measured"])
 
+    def test_no_power_reads_for_the_event_without_an_ioc(self):
+        """The 12.3" NQ1 has no display IOC: once the hub says ioc absent, subscribing to
+        panel_power makes no panel.get_power reads (each was a failed transaction at 0x66);
+        the panel_power event does not come there, the device event says why."""
+        self.hub.replies["display.get_state"]["devices"]["ioc"] = {"state": "absent"}
+        b = self.start()
+        r = b.call(3, {"subscribe": ["panel_power", "device"]})
+        self.assertEqual(r["status"], "success")
+        self.assertTrue(b.wait_events(2.5, lambda ev: any(e["event"] == "device" and e["data"].get("device") == "ioc"
+                                                          for e in ev)))
+        time.sleep(1.5)
+        self.assertEqual(self.hub.count("panel.get_power"), 0)
+        self.assertFalse([e for e in b.events if e["event"] == "panel_power"])
+
     def test_lux_falls_back_to_the_hub_when_stale(self):
         self.als.replies["get_status"]["lux"] = 9.0
         self.als.replies["get_status"]["lux_age_ms"] = 60000   # manual mode with minimal_i2c
@@ -1030,6 +1048,102 @@ class FpdCtl(Base):
             self.assertGreaterEqual(s["replies"][k]["ok"], 3)
         self.assertIn("ld_controls", s["events"])
         self.assertIn("lux", s["events"])
+
+    def test_soak_events_keep_coming(self):
+        """The rig's finding (NQ1, 2026-12-01): in a 90 s changing-values soak the host stopped
+        getting events after about 20 s. 40 s of the soak's pattern (four requests a second, an
+        ld_controls.changed for every set, a brightness change every second): events must keep
+        arriving in the second half too, and the subscription must hold."""
+        import io
+        import threading
+        mod = load_fpd_ctl()
+        rev = [10]
+
+        def on_set(req):
+            rev[0] += 1
+            self.hub.events_before.extend([{"event": "ld_controls.changed",   # answer() holds the lock
+                                   "data": {"fpga": "legacy", "applied": True, "revision": rev[0], "by": "usb",
+                                            "controls": {"alpha1": {"value": rev[0], "source": "remembered"}}}}])
+        if not SHIM:
+            self.skipTest("needs the openlog shim's f_hid emulation (tests/run.sh builds it)")
+        self.hub.on_request = {"ld_controls.set": on_set}
+        # f_hid: a written report stays queued for one interrupt poll (here 2 ms)
+        b = self.start(env_extra={"FAKE_HIDG_FD": "{fd}", "FAKE_HIDG_HOLD_MS": "2"})
+        ctl_end, relay_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stop = []
+
+        def relay():
+            import select
+            while not stop:
+                r, _, _ = select.select([relay_end, b.host], [], [], 0.2)
+                if relay_end in r:
+                    b.host.send(relay_end.recv(65)[1:])
+                if b.host in r:
+                    relay_end.send(b.host.recv(64))
+        t = threading.Thread(target=relay, daemon=True)
+        t.start()
+        out, old = io.StringIO(), sys.stdout
+        try:
+            c = mod.Bridge.__new__(mod.Bridge)
+            c.fd, c.seq, c.hub_id, c.events = ctl_end.fileno(), 1, 1, []
+            sys.stdout = out
+            mod.soak(c, 40, False, report_s=20)
+        finally:
+            sys.stdout = old
+            stop.append(1)
+            t.join(1)
+            ctl_end.close()
+            relay_end.close()
+        lines = [json.loads(x) for x in out.getvalue().strip().splitlines()]
+        first, last = lines[0], lines[-1]
+        for name in ("ld_controls", "brightness"):
+            n1 = first["events"].get(name, 0)
+            n2 = last["events"].get(name, 0) - n1
+            self.assertGreaterEqual(n1, 15, (name, first))
+            self.assertGreaterEqual(n2, 15, ("events stopped in the second half", name, last))
+        self.assertEqual(last.get("resubscribed", 0), 0, last)
+        self.assertNotIn("host not reading", b.stderr())
+
+    def test_events_survive_a_busy_host(self):
+        """The mechanism behind the rig's event loss, made deterministic: 1 s after an event the
+        bridge checked once whether the node was writable, and f_hid is not right after any
+        reply (one report queued until the host's next poll). A host busy with requests at that
+        moment was taken for gone. Here the host sends requests back to back for 1.5 s after an
+        event; its subscription must hold and the next event must arrive."""
+        if not SHIM:
+            self.skipTest("needs the openlog shim's f_hid emulation (tests/run.sh builds it)")
+        b = self.start(env_extra={"FAKE_HIDG_FD": "{fd}", "FAKE_HIDG_HOLD_MS": "2"})
+        r = b.call(3, {"subscribe": ["brightness"]})
+        self.assertEqual(r["status"], "success")
+        self.assertTrue(b.wait_events(2, lambda ev: any(e["event"] == "brightness" for e in ev)))
+        end = time.time() + 1.5
+        i = 0
+        while time.time() < end:
+            i += 1
+            self.assertTrue(b.call(2, {"v": 1, "id": i, "cmd": "hub.ping"})["ok"])
+        self.assertNotIn("host not reading", b.stderr())
+        b.events.clear()
+        self.als.replies["get_status"]["brightness"] = 77
+        self.assertTrue(b.wait_events(2.5, lambda ev: any(e["event"] == "brightness" for e in ev)),
+                        "the subscription is still there")
+
+    def test_a_host_that_stops_reading_loses_its_subscriptions(self):
+        """The other side of the rule: a host tool that exits without unsubscribing (it neither
+        reads nor sends) still has its subscriptions dropped, so the polls stop."""
+        b = self.start(hidg_like=True)
+        r = b.call(3, {"subscribe": ["brightness", "lux"]})
+        self.assertEqual(r["status"], "success")
+        # the host goes away without reading: the snapshot events fill the node
+        n0 = self.als.count("get_status")
+        end = time.time() + 6
+        while time.time() < end and "host not reading" not in b.stderr():
+            self.als.replies["get_status"]["brightness"] += 1     # an event every second
+            time.sleep(0.5)
+        self.assertIn("host not reading, subscriptions dropped", b.stderr())
+        n = self.als.count("get_status")
+        time.sleep(2.2)
+        self.assertLessEqual(self.als.count("get_status") - n, 1, "the polls stopped")
+        self.assertGreater(n, n0)
 
     def test_events_subscribe_again_after_a_bridge_restart(self):
         """A restart of the bridge alone keeps the host's node: fpd-ctl events subscribes again

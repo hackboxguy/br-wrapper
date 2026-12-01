@@ -349,6 +349,10 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
   | `lux` **[0.3.0]** | `{"lux":412.5, "valid":true, "age_s":0.4}` (`age_s` when known; `valid` false for als-dimmer's -1) | als-dimmer `get_status`'s `lux`, in the same 1 Hz poll as `brightness` (no I²C of its own). When `get_status` carries `lux_age_ms` above 2000 (als-dimmer not reading the sensor: manual mode with `minimal_i2c`, the 12.3" NQ1), the hub's `als.read` under the 2 s floor instead. Sent when it moved by more than 1 lux or 2 % since the last one sent, and at least every 10 s |
 
   Example: `{"event":"brightness","data":{"percent":42,"nits":512.3}}`.
+- **A display without an IOC [0.3.0]** (the 12.3" NQ1): once the hub reports `ioc` absent, the
+  bridge makes no `panel.get_power` reads for the `panel_power` event (each would be a failed
+  transaction at 0x66), so that event does not come there; the `device` event says `ioc` absent.
+  The first read of a hub run can still fail once: that is how the hub learns it.
 - **Panel power changed outside the hub is not seen until a hub client reads it.** Today the Stream
   Deck's Display Power key uses disptool directly. Its change appears only when some hub client
   next reads the power state (the bridge after its own set, or the web page's `panel.get_power`).
@@ -363,9 +367,14 @@ The bridge, not the host, keeps the display bus safe. A host on the USB link nee
 - **Events wait behind a request.** While the bridge handles a request (up to 3 s, §7), events are
   queued and sent after its reply, each as a whole message.
 - **A host that stops reading** (its tool exited without unsubscribing) loses its subscriptions:
-  when an event has not been taken by the host 1 s after it was written (the control node is
-  still not writable), or a later one cannot be sent within 1 s, the bridge drops them and stops
-  polling. A host subscribes again after every open anyway.
+  when the host has sent nothing since an event was written, and 1 s later the control node is
+  still not writable after a further 250 ms, or a later event cannot be sent within 1 s, the
+  bridge drops them and stops polling. A host subscribes again after every open anyway.
+  - **[0.3.0] A busy host keeps them.** Until 0.3.0 the check looked at a single instant, and
+    f_hid is unwritable right after every reply (one report queued until the host's next poll).
+    A host making several requests a second was taken for gone: on the 12.3" NQ1 rig the events
+    stopped about 20 s into a 1 Hz soak, with no `overflow` (2026-12-01). A host that sent
+    anything since the event is now known to be reading.
   - Tested on real hidg (14.6" rig, part C): f_hid holds one report, so a single unread event
     never made a later write fail. The first check alone left the subscriptions, and the polls,
     in place until the next change. With the check, the drop follows about 1 s after the first

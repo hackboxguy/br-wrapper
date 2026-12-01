@@ -145,6 +145,7 @@ class FakeHub(_Server):
         self.flash_lock = False
         self.events_before = []   # events sent before the next reply
         self.info_age_ms = 0
+        self.on_request = {}      # cmd -> fn(req), called before the reply (e.g. to push events)
 
     def push_events(self, events):
         with self.lock:
@@ -154,6 +155,8 @@ class FakeHub(_Server):
         cmd = req.get("cmd")
         self.calls.append(cmd)
         self.requests.append(req)
+        if cmd in self.on_request:
+            self.on_request[cmd](req)
         out = [dict(v=1, **e) for e in self.events_before]
         self.events_before = []
         rid = req.get("id")

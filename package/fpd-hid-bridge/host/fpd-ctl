@@ -167,7 +167,7 @@ def events_loop(b, names, out=sys.stdout, until=None):
                 subscribe(b, names)
 
 
-def soak(b, seconds, same):
+def soak(b, seconds, same, report_s=60):
     """§6.1 of usb-display-controls-proposal.md. Counts, per request kind, the outcomes (ok, or
     the error code / reason), the slowest reply and the 99th percentile; the events by name; and
     resubscribes after a bridge restart. A busy reply is counted, never retried."""
@@ -181,6 +181,7 @@ def soak(b, seconds, same):
     else:
         recs = [{"ld": True, "pc": True}, {"ld": True, "pc": False}]
     stats, lat, events = {}, {}, {}
+    resub = [0]
     t0 = time.monotonic()
     last_print = t0
 
@@ -195,7 +196,8 @@ def soak(b, seconds, same):
 
     def summary():
         out = {"elapsed_s": round(time.monotonic() - t0), "fpga": "legacy" if legacy else "spartan7",
-               "values": "same" if same else "changing", "replies": stats, "events": events, "latency_s": {}}
+               "values": "same" if same else "changing", "replies": stats, "events": events,
+               "resubscribed": resub[0], "latency_s": {}}
         for k, v in lat.items():
             v = sorted(v)
             out["latency_s"][k] = {"max": round(v[-1], 3), "p99": round(v[int(len(v) * 0.99) - 1 if len(v) > 1 else 0], 3)}
@@ -224,7 +226,11 @@ def soak(b, seconds, same):
             events[e.get("event")] = events.get(e.get("event"), 0) + 1
             if e.get("event") == "bridge" and (e.get("data") or {}).get("started"):
                 subscribe(b, names)
-        if time.monotonic() - last_print >= 60:
+                resub[0] += 1
+            elif e.get("event") == "overflow":
+                # events were dropped: the state may have moved; read it again (§8, §11.5)
+                b.hub("ld_controls.get")
+        if time.monotonic() - last_print >= report_s:
             summary()
             last_print = time.monotonic()
         i += 1

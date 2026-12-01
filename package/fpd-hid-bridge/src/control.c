@@ -659,6 +659,7 @@ static void cached_read(struct cache *c, double floor_ms, struct rd *r)
 }
 
 static double reread_due;   /* a panel.get_power 1 s after a set, for the panel_power event */
+static int reread_snapshot; /* that read is the subscription's snapshot (not after a set) */
 static double ldrestore_due; /* ld_controls.restore after a panel power-on this bridge made */
 static int ldrestore_tries;
 static unsigned sub;
@@ -692,6 +693,7 @@ static int power_set(cJSON *req, cJSON **reply, const char **why)
 		note_flash_lock(cJSON_GetObjectItemCaseSensitive(*reply, "error"));
 	cache_drop(&read_c[R_POWER]);   /* the next read is a real one */
 	reread_due = now_ms() + 1000;
+	reread_snapshot = 0;             /* the IOC just took a write: read it whatever the hub said */
 	return h == H_OK ? RD_OK : RD_ERR;
 }
 
@@ -717,6 +719,8 @@ static unsigned long ev_dropped;
  * holds one report: a host whose tool exited without unsubscribing leaves that report there,
  * and the node stays unwritable (no POLLOUT) until something opens it again. */
 static double unread_check;
+static double ev_sent_at;    /* when the last batch of events was written */
+static double host_rx_at;    /* when the host last sent a report (any channel) */
 static double als_due, hubpoll_due;
 static double ldsnap_due;            /* the ld_controls snapshot after subscribing */
 static double lux_sent = -1e9, lux_sent_at;   /* the last lux event: value, time */
@@ -787,6 +791,17 @@ static void dev_seen(const char *name, const char *state)
 
 /* The hub events behind the host's subscriptions: device.state / fpga.reconfigured for "device",
  * ld_controls.changed for "ld_controls". All of the bridge's hub subscriptions are replaced. */
+/* The hub's last word on the display IOC (0x66): "absent" once a transaction to it failed (the
+ * 12.3" NQ1 has none). The event path's own panel.get_power reads are skipped then: each would be a
+ * failed transaction on the display bus for nothing (rig, 2026-12-01). */
+static int ioc_absent(void)
+{
+	for (unsigned i = 0; i < NDEVS; i++)
+		if (!strcmp(devs[i].name, "ioc"))
+			return !strcmp(devs[i].state, "absent");
+	return 0;
+}
+
 static void hub_subscribe(unsigned mask)
 {
 	cJSON *p = cJSON_CreateObject(), *ev = cJSON_CreateArray(), *rep;
@@ -880,8 +895,10 @@ static void set_subscription(unsigned mask)
 		als_due = now_ms();
 	if (mask & EV_HUB)
 		hubpoll_due = now_ms();
-	if (mask & EV_PANEL)
+	if (mask & EV_PANEL) {
 		reread_due = now_ms();   /* the snapshot: a (cached) panel.get_power */
+		reread_snapshot = 1;
+	}
 }
 
 /* The host stopped reading (its tool exited without unsubscribing): every further event would
@@ -899,7 +916,14 @@ static void ev_host_gone(int from)
 }
 
 /* 1 s after the last event: still not taken by the host (rig, 14.6": a single unread event
- * never made a later write fail, so the subscriptions and polls stayed until the next change) */
+ * never made a later write fail, so the subscriptions and polls stayed until the next change).
+ *
+ * Not a host that sent anything since: it is reading (its replies come back on this node). And
+ * not on one look: f_hid holds one report, so right after any reply the node is unwritable until
+ * the host's next interrupt poll, a few ms. Checked at a single instant, a host making four
+ * requests a second was taken for gone about 20 s into a soak (NQ1 rig, 2026-12-01: events
+ * stopped, no overflow). A host that stopped reading leaves the node unwritable for good, so
+ * 250 ms of waiting tells the two apart. */
 static void ev_check_unread(int cfd, double t)
 {
 	struct pollfd p = { .fd = cfd, .events = POLLOUT };
@@ -907,7 +931,9 @@ static void ev_check_unread(int cfd, double t)
 	if (!unread_check || t < unread_check)
 		return;
 	unread_check = 0;
-	if (sub && poll(&p, 1, 0) == 0)
+	if (!sub || host_rx_at > ev_sent_at)
+		return;
+	if (poll(&p, 1, 250) == 0)
 		ev_host_gone(0);
 }
 
@@ -924,8 +950,10 @@ static void ev_flush(int cfd)
 		ev_host_gone(i);
 		return;
 	}
-	if (n)
-		unread_check = now_ms() + 1000;
+	if (n) {
+		ev_sent_at = now_ms();
+		unread_check = ev_sent_at + 1000;
+	}
 	evq_n = 0;
 	if (ev_dropped && sub) {
 		cJSON *d = cJSON_CreateObject();
@@ -1848,6 +1876,7 @@ static void ctrl_read(int cfd, struct msgbuf *m, const struct touch_info *ti)
 		size_t k;
 
 		link_ok("ctrl", &resets);
+		host_rx_at = now_ms();   /* the host is there and reading (ev_check_unread) */
 		if (stop)
 			return;
 		if (n < CTRL_HDR_LEN)
@@ -1929,7 +1958,7 @@ void *ctrl_thread(void *arg)
 			ld_restore_after_power_on();
 		if (reread_due && t >= reread_due) {
 			reread_due = 0;
-			if (sub & EV_PANEL) {
+			if ((sub & EV_PANEL) && !(reread_snapshot && ioc_absent())) {
 				struct rd rr;
 
 				cached_read(&read_c[R_POWER], READ_FLOOR_MS, &rr);
