@@ -454,6 +454,16 @@ exist in als-dimmer (`src/main.cpp`, `src/json_protocol.cpp`):
 false). These are als-dimmer's own error shapes. The bridge adds `code` only to the errors it
 makes itself, so the HAL reads `data.error_code` for als-dimmer's errors.
 
+**While a calibration runs** (display-hub-web `docs/calibration-plan.md`, from image 2.73), the
+page's brightness sweep holds the brightness: every write on channel 1 (`set_brightness`,
+`adjust_brightness`, `set_absolute_brightness`, `set_mode`, `set_ld_dynamic`,
+`set_privacy_level`, `set_privacy_mode`) answers `{"status":"error", "message":"Held by
+calibration: ...", "data":{"error_code":"HELD", "owner":"calibration", "left_s":N}}` and changes
+nothing. Reads are answered as usual, and `get_status` shows `"held":{"owner","left_s"}`. The HAL
+treats `HELD` as "calibration running, try again later" (not a failure), and should not retry
+faster than once per `left_s`. When the run ends, `get_calibration_info` may report a new,
+measured table: read it again then.
+
 **What is missing.** The real gap is not the uncalibrated case. It is the case of a reference table
 being loaded:
 
@@ -738,6 +748,7 @@ The order matters: the hub first, then the gateway, so that there is never a sec
 - brightness in nits: `get_absolute_brightness`, `set_absolute_brightness` and
   `get_calibration_info` on channel 1, with the trust rule of §4.1, and percent as the fallback;
   `data.error_code` `CALIBRATION_NOT_LOADED` handled;
+- `data.error_code` `HELD` handled as "calibration running, try later" (from 2.73);
 - AIDL surface suggestions: `getDisplayControls()`, `setDisplayControls()`, and a callback for
   changes.
 

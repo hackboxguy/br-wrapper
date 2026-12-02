@@ -338,6 +338,11 @@ def main(argv):
         print(__doc__)
         return 2
     print(json.dumps(r, indent=2))
+    d = r.get("data") if isinstance(r.get("data"), dict) else {}
+    if d.get("error_code") == "HELD":
+        # als-dimmer's brightness hold (display-hub-web calibration-plan.md §6.1): not a failure
+        print(f"fpd-ctl: a brightness calibration is running ({d.get('owner')}): brightness is locked; "
+              f"try again in {d.get('left_s', '?')} s or when it has finished", file=sys.stderr)
     return 0 if r.get("status") == "success" else 1
 
 

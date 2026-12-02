@@ -11,6 +11,16 @@ The script intentionally does not start or stop qt-demo-launcher/disp-tester.
 On normal completion it leaves disp-tester running with a completion overlay.
 On SIGTERM/SIGINT it restores the original als-dimmer mode/brightness as
 quickly as possible and exits, allowing disp-tester to finish shutting down.
+
+--display=hub (display-hub-web docs/calibration-plan.md §2): the same sweep with no disp-tester
+and no HDMI picture, for the web page's calibration unit. White comes from the deserializer's
+pattern generator through display-hub (serdes.set_pattern, owner "calibration"), progress goes to
+a JSON status file, the temperature comes from hub thermal.read, and every als-dimmer write is
+made under the brightness hold (als-dimmer "hold", a 30 s lease renewed while the sweep runs).
+The run stops with a plain reason when the white goes dark (the source stopped sending video:
+the deserializer's white needs it, and stays dark after the source returns), the hold is lost,
+LD / PC change, or the thermal limiter cuts in; it never installs such a run.
+--restore-from-record undoes a run that could not clean up (unit stop, reboot).
 """
 
 import argparse
@@ -18,6 +28,7 @@ import csv
 import ctypes
 import datetime
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -32,6 +43,19 @@ import time
 DEFAULT_ALS_SOCKET = "/tmp/als-dimmer.sock"
 DEFAULT_HUB_CTL = "/home/pi/display-hub/bin/display-hub-ctl"
 DEFAULT_DISPTOOL = "/home/pi/micropanel/bin/disptool"
+DEFAULT_HUB_SOCKET = "/run/display-hub/display-hub.sock"
+DEFAULT_WHITE_POINT_FILE = "/home/pi/system-settings/white-point-calibration.json"
+PATTERN_OWNER = "calibration"
+HOLD_OWNER = "calibration"
+HOLD_LEASE_S = 30
+HOLD_RENEW_S = 10
+PATTERN_EXTEND_S = 60
+# The short sweep (calibration-plan.md §4): every 5 % down to 15, then every 1 % to 0, where the
+# reference tables were furthest off and the Dolby team looks. 29 rows.
+SHORT_STEPS = list(range(100, 14, -5)) + list(range(10, -1, -1))
+# als-dimmer commands that change what the sweep measures: made with the hold's token.
+ALS_WRITE_COMMANDS = {"set_mode", "set_brightness", "adjust_brightness", "set_absolute_brightness",
+                      "set_ld_dynamic", "set_privacy_level", "set_privacy_mode"}
 
 
 def unit_serial(hub_ctl, disptool):
@@ -142,6 +166,11 @@ class ColorimeterDisconnectedError(RuntimeError):
     pass
 
 
+class SweepAbort(RuntimeError):
+    """A hub-mode stop with a plain reason for the page (the white went dark, the hold was lost,
+    LD / PC changed, the thermal limiter cut in, the display bus was reserved)."""
+
+
 class I2cMsg(ctypes.Structure):
     _fields_ = [
         ("addr", ctypes.c_uint16),
@@ -191,9 +220,32 @@ def terminate_active_process():
             pass
 
 
+# Periodic work that must go on while the sweep waits (renew the hold, extend the pattern, write
+# the status): run from every sleep and spotread wait. A hook never raises; it records a failure
+# in _tick_failure, which the sweep checks before each reading (tick_failure_check()).
+_tick_hooks = []
+_tick_failure = None
+
+
+def run_ticks():
+    global _tick_failure
+    for hook in list(_tick_hooks):
+        try:
+            hook()
+        except Exception as e:  # noqa: BLE001 - a hook must not break a sleep
+            if _tick_failure is None:
+                _tick_failure = str(e)
+
+
+def tick_failure_check():
+    if _tick_failure:
+        raise SweepAbort(_tick_failure)
+
+
 def interruptible_sleep(seconds):
     end = time.monotonic() + max(0.0, seconds)
     while not stop_requested():
+        run_ticks()
         remaining = end - time.monotonic()
         if remaining <= 0:
             return True
@@ -215,7 +267,11 @@ class JsonLineClient:
     def call(self, command, **params):
         if stop_requested():
             raise InterruptedError("stop requested")
+        return self.call_always(command, **params)
 
+    def call_always(self, command, **params):
+        """call() also after a stop signal: for the restore on the way out (a SIGTERM must still
+        put mode and brightness back)."""
         msg = {"command": command}
         if params:
             msg["params"] = params
@@ -332,10 +388,18 @@ class CsvRecorder:
             self.file.write(f"# unit={unit}\n")
         self.file.write(f"# output_type={self.output_type}\n")
         self.file.write(f"# timestamp={datetime.datetime.now().astimezone().isoformat()}\n")
-        self.file.write(
-            f"# start={self.args.start} end={self.args.end} step={self.args.step} "
-            f"settle_seconds={self.args.settle_seconds} max_retries={self.args.max_retries}\n"
-        )
+        if getattr(self.args, "steps_list", None):
+            self.file.write(
+                f"# points={self.args.points or 'list'} steps={','.join(str(x) for x in self.args.steps_list)} "
+                f"settle_seconds={self.args.settle_seconds} max_retries={self.args.max_retries}\n"
+            )
+        else:
+            self.file.write(
+                f"# start={self.args.start} end={self.args.end} step={self.args.step} "
+                f"settle_seconds={self.args.settle_seconds} max_retries={self.args.max_retries}\n"
+            )
+        for key, value in getattr(self.args, "extra_header", []):
+            self.file.write(f"# {key}={one_line(str(value), 300)}\n")
         self.file.write(f"# planned_steps={self.total_steps}\n")
         if self.args.temp_cmd:
             self.file.write(f"# temp_source_cmd={one_line(self.args.temp_cmd, 200)}\n")
@@ -529,6 +593,7 @@ def run_process_capture(argv, timeout, shell=False):
                 proc.kill()
                 out, _ = proc.communicate(timeout=1)
                 raise subprocess.TimeoutExpired(argv, timeout, output=out)
+            run_ticks()
             time.sleep(0.1)
         out, _ = proc.communicate(timeout=1)
         if proc.returncode != 0:
@@ -683,31 +748,40 @@ def response_ok(response):
     return isinstance(response, dict) and response.get("status") == "success"
 
 
-def connect_als(args):
+def connect_als(args, cls=None):
     socket_path = args.als_socket
     if socket_path is None and os.path.exists(DEFAULT_ALS_SOCKET):
         socket_path = DEFAULT_ALS_SOCKET
 
     target = f"socket={socket_path}" if socket_path else f"tcp={args.als_host}:{args.als_port}"
     print(f"connecting to als-dimmer ({target})...", file=sys.stderr)
-    return JsonLineClient(socket_path, args.als_host, args.als_port, args.als_timeout)
+    return (cls or JsonLineClient)(socket_path, args.als_host, args.als_port, args.als_timeout)
 
 
 def restore_als(client, original_mode, original_brightness, no_restore):
+    """True when mode and brightness were put back (or nothing was to be done)."""
     if no_restore or client is None:
-        return
+        return True
     if original_mode is None:
-        return
+        return True
     try:
         if original_mode == "manual":
-            client.call("set_brightness", brightness=original_brightness)
+            client.call_always("set_brightness", brightness=original_brightness)
         else:
-            client.call("set_mode", mode="auto")
+            client.call_always("set_mode", mode="auto")
     except Exception as e:
         print(f"warning: failed to restore als-dimmer state: {e}", file=sys.stderr)
+        return False
+    return True
 
 
 def resolve_calibration_target(args):
+    # The table als-dimmer actually loads (get_calibration_info table_path, als-dimmer with
+    # measured/ support): its name is the one a measured table must carry. The config-name map
+    # below is the fallback for an older als-dimmer (its default, dimmer_neutral.csv, is not the
+    # table every config loads: the 12.3" NQ1's is dimmer_12_3_nq1v1.csv).
+    if not args.calibration_target and getattr(args, "als_table_path", ""):
+        return args.als_table_path, "als-dimmer get_calibration_info"
     if args.calibration_target:
         if os.path.isabs(args.calibration_target):
             return args.calibration_target, "explicit"
@@ -724,8 +798,19 @@ def resolve_calibration_target(args):
     return os.path.join(args.calibration_dir, filename), resolved
 
 
+def measured_target(target):
+    """Where a measured table goes: calibrations/measured/<name> (calibration-plan.md §7.2, C6).
+    als-dimmer loads it instead of the reference table <name>; the reference stays untouched, a
+    factory reset keeps measured/, and deleting the file reverts to the reference."""
+    d, name = os.path.split(os.path.abspath(target))
+    if os.path.basename(d) == "measured":
+        return os.path.join(d, name)
+    return os.path.join(d, "measured", name)
+
+
 def install_calibration(args):
     target, source_config = resolve_calibration_target(args)
+    target = measured_target(target)
     target_dir = os.path.dirname(os.path.abspath(target))
     use_sudo = not args.no_calibration_sudo
 
@@ -834,6 +919,13 @@ def validate_sweep_csv(path, expected_steps, args):
     if len(nits_values) > 1 and max(nits_values) <= min(nits_values):
         return False, "nits did not change across sweep"
 
+    # More brightness never gives less light: a row below one at a lower % (beyond the probe's
+    # noise, 2 % or 0.5 cd/m2) is a bad reading, not the panel.
+    ordered = sorted(nits_by_pct.items())
+    for (p_lo, n_lo), (p_hi, n_hi) in zip(ordered, ordered[1:]):
+        if n_hi < n_lo - max(0.5, n_lo * 0.02):
+            return False, f"not monotonic: {n_hi:.1f} nits at {p_hi} % after {n_lo:.1f} at {p_lo} %"
+
     return True, "ok"
 
 
@@ -868,6 +960,7 @@ def wait_for_colorimeter_placement(client, display, args):
     attempt = 1
     while not stop_requested():
         require_colorimeter_still_connected(display, args)
+        reading_guard()
 
         elapsed = time.monotonic() - start
         nits, _retries = measure_nits(0, args.retry_sleep, args.spotread_timeout)
@@ -900,6 +993,15 @@ def wait_for_colorimeter_placement(client, display, args):
             raise InterruptedError("stop requested")
 
     raise InterruptedError("stop requested")
+
+
+# Hub mode sets this to its per-reading checks (the hold, the white, the source).
+_reading_guard = None
+
+
+def reading_guard():
+    if _reading_guard:
+        _reading_guard()
 
 
 def setup_display(display, args):
@@ -1001,6 +1103,475 @@ def validate_args(args):
                 return False
 
     return True
+
+
+# ---- --display=hub: the headless sweep (display-hub-web calibration-plan.md §2) -------------
+
+class HubClient:
+    """display-hub's line-JSON socket (display-hub protocol.md §2). Reconnects once on a broken
+    connection (a hub restart); events (only sent after a subscribe) are skipped."""
+
+    def __init__(self, path, timeout=6.0):
+        self.path = path
+        self.timeout = timeout
+        self._sock = None
+        self._buf = b""
+        self._id = 0
+
+    def _connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.path)
+        self._sock = sock
+        self._buf = b""
+
+    def close(self):
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        self._sock = None
+
+    def call(self, cmd, params=None):
+        last = None
+        for _attempt in range(2):
+            try:
+                if not self._sock:
+                    self._connect()
+                self._id += 1
+                req = {"v": 1, "id": self._id, "cmd": cmd}
+                if params:
+                    req["params"] = params
+                self._sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+                while True:
+                    while b"\n" not in self._buf:
+                        chunk = self._sock.recv(65536)
+                        if not chunk:
+                            raise OSError("display-hub closed the connection")
+                        self._buf += chunk
+                    line, self._buf = self._buf.split(b"\n", 1)
+                    reply = json.loads(line.decode("utf-8"))
+                    if reply.get("id") == self._id:
+                        return reply
+            except (OSError, ValueError) as e:
+                last = e
+                self.close()
+        raise RuntimeError(f"display-hub not reachable: {last}")
+
+
+def hub_data(reply, what):
+    """The reply's data, or a plain SweepAbort (the display bus reserved, or the hub's error)."""
+    if reply.get("ok"):
+        return reply.get("data") or {}
+    err = reply.get("error") or {}
+    if err.get("code") == "busy" and err.get("reason") == "flash_lock":
+        raise SweepAbort("a display firmware update or the display re-init started: the display bus is reserved")
+    raise SweepAbort(f"{what}: {err.get('message') or err.get('code') or 'display-hub refused'}")
+
+
+class StatusFile:
+    """The run's state for the gateway (GET /api/v1/calibration): one JSON object, written
+    atomically (temporary file and rename), at most twice a second unless forced."""
+
+    def __init__(self, path):
+        self.path = path
+        self.data = {"phase": "starting", "started_at": time.time(), "readings": [],
+                     "message": "", "result": None, "reason": None}
+        self._written = 0.0
+
+    def update(self, force=False, **fields):
+        self.data.update(fields)
+        self.write(force)
+
+    def write(self, force=False):
+        if not self.path:
+            return
+        now = time.monotonic()
+        if not force and now - self._written < 0.5:
+            return
+        self._written = now
+        self.data["updated_at"] = time.time()
+        self.data["elapsed_s"] = round(time.time() - self.data["started_at"], 1)
+        tmp = self.path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"warning: status file not written: {e}", file=sys.stderr)
+
+
+class HubDisplay:
+    """The disp-tester interface the sweep uses (command / best_effort / set_overlay_text),
+    backed by display-hub's deserializer pattern and the status file."""
+
+    def __init__(self, hub, status):
+        self.hub = hub
+        self.status = status
+        self.on = False
+        self._extended = 0.0
+        self._checked = 0.0
+
+    def command(self, command, required=False):
+        if command.startswith("pattern "):
+            self.start_white()
+        return "OK"
+
+    def best_effort(self, _command):
+        pass
+
+    def set_overlay_text(self, message):
+        if message is not None:
+            self.status.update(message=str(message).replace("\\n", "\n"))
+
+    def start_white(self):
+        if self.on:
+            return
+        hub_data(self.hub.call("serdes.set_pattern", {"generator": "des", "pattern": "white",
+                                                      "owner": PATTERN_OWNER}),
+                 "the white could not be turned on")
+        self.on = True
+        self._extended = time.monotonic()
+        print("white on (deserializer pattern generator)", file=sys.stderr)
+
+    def check_white(self):
+        """Before every reading: the white is still on, and the source still sends video.
+        src_video false once ends the run: the white stays dark after the source returns."""
+        d = hub_data(self.hub.call("serdes.get_pattern"), "the pattern state could not be read")
+        self._checked = time.monotonic()
+        if d.get("src_video") is False:
+            raise SweepAbort("the video source stopped sending: the white went dark "
+                             "(keep the PC awake: no screensaver or display sleep)")
+        if not d.get("on") or d.get("owner") != PATTERN_OWNER:
+            raise SweepAbort(f"the white ended ({d.get('last_end') or 'turned off'})")
+
+    def tick(self):
+        if not self.on:
+            return
+        now = time.monotonic()
+        if now - self._extended >= PATTERN_EXTEND_S:
+            r = self.hub.call("serdes.set_pattern", {"generator": "des", "extend": True, "owner": PATTERN_OWNER})
+            self._extended = now
+            if not r.get("ok"):
+                err = r.get("error") or {}
+                raise RuntimeError(f"the white ended ({err.get('reason') or err.get('code')})")
+        if now - self._checked >= 5:
+            self.check_white()   # also between readings: a drop during a settle or a spotread
+
+    def stop_white(self):
+        if not self.on:
+            return
+        self.on = False
+        for _attempt in range(3):
+            try:
+                r = self.hub.call("serdes.set_pattern", {"generator": "des", "pattern": "off", "owner": PATTERN_OWNER})
+            except RuntimeError as e:
+                print(f"warning: white off: {e}", file=sys.stderr)
+                return
+            if r.get("ok") or (r.get("error") or {}).get("reason") != "rate_limited":
+                break
+            time.sleep(1.1)
+        print("white off", file=sys.stderr)
+
+
+class HeldAlsClient(JsonLineClient):
+    """als-dimmer under the brightness hold: every write carries the hold's token; HOLD_LOST /
+    HELD on a write ends the run (another writer could have changed what is measured)."""
+
+    token = None
+    _renewed = 0.0
+
+    def take_hold(self):
+        r = JsonLineClient.call(self, "hold", owner=HOLD_OWNER, lease_s=HOLD_LEASE_S)
+        if not response_ok(r):
+            data = r.get("data") or {}
+            if data.get("error_code") == "HELD":
+                raise SweepAbort(f"brightness is held by {data.get('owner')}: another calibration is running")
+            raise SweepAbort(f"the brightness hold could not be taken: {r.get('message')}")
+        self.token = r["data"]["token"]
+        self._renewed = time.monotonic()
+
+    def _with_token(self, command, params):
+        if self.token and command in ALS_WRITE_COMMANDS:
+            params = dict(params, hold_token=self.token)
+        return params
+
+    def _check(self, r):
+        code = (r.get("data") or {}).get("error_code") if isinstance(r, dict) else None
+        if code in ("HOLD_LOST", "HELD"):
+            self.token = None   # the restore then writes without it
+            raise SweepAbort("the brightness hold was lost (als-dimmer restarted?): another writer could have "
+                             "changed the brightness")
+        return r
+
+    def call(self, command, **params):
+        return self._check(JsonLineClient.call(self, command, **self._with_token(command, params)))
+
+    def call_always(self, command, **params):
+        return self._check(JsonLineClient.call_always(self, command, **self._with_token(command, params)))
+
+    def tick(self):
+        if self.token and time.monotonic() - self._renewed >= HOLD_RENEW_S:
+            r = JsonLineClient.call_always(self, "hold", owner=HOLD_OWNER, lease_s=HOLD_LEASE_S, token=self.token)
+            self._renewed = time.monotonic()
+            if not response_ok(r):
+                self.token = None
+                raise RuntimeError("the brightness hold was lost (als-dimmer restarted?)")
+
+    def release(self):
+        if self.token:
+            try:
+                JsonLineClient.call_always(self, "release", token=self.token)
+            except Exception as e:  # noqa: BLE001
+                print(f"warning: hold release: {e}", file=sys.stderr)
+            self.token = None
+
+
+def hub_temperature_sampler(args, hub):
+    """thermal.read through the hub (one transaction). Absent on a type without the display IOC
+    (the 12.3" NQ1: device_not_configured): no temperature, an empty column."""
+    try:
+        r = hub.call("thermal.read")
+    except RuntimeError:
+        r = {}
+    d = r.get("data") or {}
+    if not r.get("ok") or not d.get("valid"):
+        args.temp_source_description = ""
+        print("backlight temperature: not available through display-hub", file=sys.stderr)
+        return lambda: None
+    args.temp_source_description = "display-hub thermal.read"
+
+    def sample():
+        try:
+            rr = hub.call("thermal.read")
+        except RuntimeError:
+            return None
+        dd = rr.get("data") or {}
+        return float(dd["bl_temp_c"]) if rr.get("ok") and dd.get("valid") else None
+
+    return sample
+
+
+def ld_snapshot(hub):
+    """LD / PC / alpha as the hub's record has them (no I2C on the legacy FPGA; at most two reads
+    per 10 s on a Spartan-7)."""
+    d = hub_data(hub.call("ld_controls.get"), "LD / PC could not be read")
+    controls = {k: (v or {}).get("value") for k, v in (d.get("controls") or {}).items()}
+    return d.get("fpga"), controls
+
+
+def white_point_line(path):
+    try:
+        st = os.stat(path)
+        with open(path, "rb") as f:
+            digest = hashlib.sha1(f.read()).hexdigest()[:12]
+        when = datetime.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="minutes")
+        return f"{os.path.basename(path)} {when} sha1={digest}"
+    except OSError:
+        return "none"
+
+
+def collapsed(prev, pct, nits):
+    """A reading that collapsed against the last good one (calibration-plan.md §8): below a quarter
+    of what the last row predicts at this level, or under 1 cd/m2 above 5 %. A short source drop
+    between two pattern checks leaves the white dark with src_video true at both: only the
+    measured value shows it."""
+    if nits is None or pct <= 0:
+        return False
+    if pct > 5 and nits < 1.0:
+        return True
+    if not prev:
+        return False
+    prev_pct, prev_nits = prev
+    if prev_pct <= 0 or prev_nits <= 0:
+        return False
+    expected = prev_nits * pct / prev_pct
+    return nits < expected / 4.0
+
+
+def predicted_nits(good, pct):
+    """What the rows measured so far predict at pct: the line through the last two good rows,
+    or the last row scaled through zero when there is only one. None without a row."""
+    if not good:
+        return None
+    if len(good) == 1:
+        p1, n1 = good[-1]
+        return n1 * pct / p1 if p1 > 0 else None
+    (p2, n2), (p1, n1) = good[-2], good[-1]
+    if p1 == p2:
+        return n1
+    return n1 + (n1 - n2) * (pct - p1) / (p1 - p2)
+
+
+def implausible(good, pct, nits, tolerance_pct):
+    """A reading further than tolerance_pct from what its neighbours predict (calibration-plan.md
+    §8; the curves on both rigs are straight within about 1 %): a blip inside one reading, with
+    the source back at both pattern checks, leaves a wrong value that is still far above zero
+    (.196: 518.8 at 55 % where 775 was predicted). Not at 0 %, and never under 0.5 cd/m2 apart."""
+    if tolerance_pct <= 0 or nits is None or pct <= 0:
+        return False
+    expected = predicted_nits(good, pct)
+    if expected is None or expected <= 0:
+        return False
+    return abs(nits - expected) > max(0.5, expected * tolerance_pct / 100.0)
+
+
+def least_squares_slope(points):
+    """Slope of y over t (per second) through (t, y) points."""
+    n = len(points)
+    if n < 2:
+        return 0.0
+    mt = sum(p[0] for p in points) / n
+    my = sum(p[1] for p in points) / n
+    den = sum((p[0] - mt) ** 2 for p in points)
+    if den <= 0:
+        return 0.0
+    return sum((p[0] - mt) * (p[1] - my) for p in points) / den
+
+
+def stabilise_decision(readings, window_s, max_slope_pct_min, max_temp_delta):
+    """readings: (t, nits, temp_or_None). Stable when, over the last window_s, the luminance
+    slope is below max_slope_pct_min (% of the mean per minute) and, where there is a
+    temperature, it moved less than max_temp_delta. Returns (stable, slope_pct_min, temp_delta),
+    or (None, ...) while the window is not yet full."""
+    if not readings:
+        return None, None, None
+    t_end = readings[-1][0]
+    if t_end - readings[0][0] < window_s:
+        return None, None, None
+    win = [r for r in readings if r[0] >= t_end - window_s]
+    mean = sum(r[1] for r in win) / len(win)
+    if mean <= 0:
+        return False, None, None
+    slope = least_squares_slope([(r[0], r[1]) for r in win]) * 60.0 / mean * 100.0
+    temps = [r[2] for r in win if r[2] is not None]
+    tdelta = (max(temps) - min(temps)) if len(temps) >= 2 else None
+    stable = abs(slope) < max_slope_pct_min and (tdelta is None or tdelta < max_temp_delta)
+    return stable, slope, tdelta
+
+
+def wait_for_stability(client, display, args, status, temperature_sampler, brightness):
+    """The thermal-stabilisation option (calibration-plan.md §5): white at the sweep's start
+    brightness, one reading every stabilise_interval_s, until stable or stabilise_max_s."""
+    response = client.call("set_brightness", brightness=int(brightness))
+    if not response_ok(response):
+        raise RuntimeError(f"stabilise set_brightness failed: {response}")
+    readings = []
+    start = time.monotonic()
+    while True:
+        tick_failure_check()
+        display.check_white()
+        require_colorimeter_still_connected(display, args)
+        nits, _ = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout)
+        temp = temperature_sampler()
+        now = time.monotonic()
+        if nits is not None:
+            readings.append((now, nits, temp))
+        stable, slope, tdelta = stabilise_decision(readings, args.stabilise_window_s,
+                                                   args.stabilise_max_slope, args.stabilise_max_temp_delta)
+        waited = now - start
+        info = {"method": "probe+temp" if any(r[2] is not None for r in readings) else "probe",
+                "waited_s": round(waited), "max_s": args.stabilise_max_s,
+                "drift_pct_per_min": None if slope is None else round(slope, 3),
+                "target": args.stabilise_max_slope,
+                "temp_delta_c": None if tdelta is None else round(tdelta, 2),
+                "nits": None if nits is None else round(nits, 2), "temp_c": temp}
+        status.update(stabilise_info=info)
+        if stable:
+            info["stable"] = True
+            return info
+        if waited >= args.stabilise_max_s:
+            info["stable"] = False
+            print("stabilise: maximum wait reached, sweeping anyway (stable=no)", file=sys.stderr)
+            return info
+        if not interruptible_sleep(args.stabilise_interval_s):
+            raise InterruptedError("stop requested")
+
+
+def write_restore_record(path, data):
+    if not path:
+        return
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def remove_restore_record(path):
+    if path:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def restore_from_record(args):
+    """Undo a hub-mode run that could not clean up (the unit's ExecStopPost, the gateway at
+    start after a reboot): als-dimmer mode and brightness as they were, the hold released, the
+    white off (if this run's owner still has it). Then the record goes. 0 = nothing to do or
+    done."""
+    path = args.restore_from_record
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        print(f"restore record unreadable ({e}); removing it", file=sys.stderr)
+        remove_restore_record(path)
+        return 1
+    ok = True
+    try:
+        als = connect_als(args)
+        token = rec.get("hold_token")
+        if rec.get("mode") is not None:
+            if rec["mode"] == "manual":
+                cmd, params = "set_brightness", {"brightness": rec.get("brightness")}
+            else:
+                cmd, params = "set_mode", {"mode": "auto"}
+            # With the run's token while its hold may still run (up to its lease); without it
+            # once the hold has gone (HOLD_LOST).
+            r = als.call_always(cmd, **(dict(params, hold_token=token) if token else params))
+            if not response_ok(r) and (r.get("data") or {}).get("error_code") == "HOLD_LOST":
+                r = als.call_always(cmd, **params)
+            ok = ok and response_ok(r)
+            print(f"restore: {cmd} {params} -> {'ok' if response_ok(r) else r}", file=sys.stderr)
+        if token:
+            als.call_always("release", token=token)
+        als.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"restore: als-dimmer: {e}", file=sys.stderr)
+        ok = False
+    try:
+        hub = HubClient(args.hub_socket)
+        d = (hub.call("serdes.get_pattern").get("data") or {})
+        if d.get("on") and d.get("owner") == PATTERN_OWNER:
+            hub.call("serdes.set_pattern", {"generator": "des", "pattern": "off", "owner": PATTERN_OWNER})
+            print("restore: white off", file=sys.stderr)
+        hub.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"restore: display-hub: {e}", file=sys.stderr)
+        ok = False
+    if args.status_file:
+        try:
+            with open(args.status_file) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            st = None
+        if st and st.get("phase") not in ("done", "failed", "cancelled"):
+            st.update(phase="failed", result="interrupted",
+                      reason=rec.get("why") or "interrupted (stopped or restarted); mode, brightness and the picture were put back")
+            sf = StatusFile(args.status_file)
+            sf.data = st
+            sf.write(force=True)
+    if ok:
+        remove_restore_record(path)
+    return 0 if ok else 1
 
 
 def parse_args():
@@ -1139,26 +1710,124 @@ def parse_args():
                         help="Fallback calibration filename when config symlink is not recognized.")
     parser.add_argument("--restart-command", default=DEFAULT_RESTART_COMMAND,
                         help="Command used after installing calibration. Empty string skips restart.")
+    hub = parser.add_argument_group("headless sweep (--display=hub, display-hub-web calibration-plan.md)")
+    hub.add_argument("--display", choices=("disp-tester", "hub"), default="disp-tester",
+                     help="disp-tester: white and progress on the Pi's HDMI (the touch flow); hub: white from the "
+                          "deserializer's pattern generator through display-hub, progress to --status-file.")
+    hub.add_argument("--hub-socket", default=DEFAULT_HUB_SOCKET, help="display-hub's socket (hub mode).")
+    hub.add_argument("--status-file", default="", help="hub mode: the run's state as JSON for the gateway.")
+    hub.add_argument("--restore-record", default="",
+                     help="hub mode: written before the first change (mode, brightness, the hold's token), removed "
+                          "after a clean restore; --restore-from-record undoes a run that left it.")
+    hub.add_argument("--restore-from-record", default="",
+                     help="Only restore from this record (mode, brightness, hold, white) and exit.")
+    hub.add_argument("--points", choices=("full", "short"), default=None,
+                     help="full: 100..0 in 1 %% steps (101 rows); short: 100..15 by 5, then 10..0 by 1 (29 rows). "
+                          "Overrides --start/--end/--step.")
+    hub.add_argument("--stabilise", action="store_true",
+                     help="Before the sweep, wait until the luminance at the start brightness is stable "
+                          "(and the backlight temperature, where there is one).")
+    hub.add_argument("--stabilise-window-s", type=float, default=180.0)
+    hub.add_argument("--stabilise-interval-s", type=float, default=20.0)
+    hub.add_argument("--stabilise-max-slope", type=float, default=0.1, help="%% of the luminance per minute.")
+    hub.add_argument("--stabilise-max-temp-delta", type=float, default=0.2, help="degC over the window.")
+    hub.add_argument("--stabilise-max-s", type=float, default=1800.0)
+    hub.add_argument("--plausibility-pct", type=float, default=10.0,
+                     help="hub mode: re-measure a row further than this from what the rows before predict; fail if it "
+                          "stays off. 0 = off.")
+    hub.add_argument("--end-check", action=argparse.BooleanOptionalAction, default=True,
+                     help="hub mode: measure the first step again after the last row and record the drift.")
+    hub.add_argument("--install-helper", default="",
+                     help="hub mode: install through this fixed root helper (sudo -n HELPER CSV) instead of cp.")
+    hub.add_argument("--white-point-file", default=DEFAULT_WHITE_POINT_FILE)
     parser.add_argument("--no-calibration-sudo", action="store_true",
                         help="Do not use non-interactive sudo for calibration install/restart.")
 
     return parser.parse_args()
 
 
+def plan_steps(args):
+    if args.points == "short":
+        steps = list(SHORT_STEPS)
+    elif args.points == "full":
+        steps = list(range(100, -1, -1))
+    else:
+        args.steps_list = None
+        if args.ascending:
+            return build_step_list(min(args.start, args.end), max(args.start, args.end), args.step)
+        return build_step_list(max(args.start, args.end), min(args.start, args.end), args.step)
+    if args.ascending:
+        steps.reverse()
+    args.steps_list = steps
+    return steps
+
+
+def hub_preflight(args, hub, client, status_data):
+    """Hub mode, before anything is changed: refusals with a plain reason, and the state the
+    table is valid for (calibration-plan.md §6.2), as header lines."""
+    if (status_data.get("privacy_mode") or {}).get("enabled"):
+        raise SweepAbort("the privacy film is on: turn it off, then start again")
+    pat = hub_data(hub.call("serdes.get_pattern"), "the pattern generator could not be read")
+    if pat.get("available") is False:
+        raise SweepAbort("the serializer driver has no pattern generator control (diag/pattern)")
+    if pat.get("on"):
+        raise SweepAbort(f"a test pattern is on ({pat.get('owner') or 'no owner'}): turn it off first")
+    if pat.get("src_video") is False:
+        raise SweepAbort("no video from the source: the white needs it (switch the PC or the Pi output on)")
+    info = hub_data(hub.call("hub.get_info"), "display-hub did not answer")
+    fpga, ld_controls = ld_snapshot(hub)
+    ld_status = client.call("get_ld_status")
+    ld = (ld_status.get("data") or {}).get("ld") or {} if response_ok(ld_status) else {}
+    ld_dynamic = ("not available" if ld.get("available") is False
+                  else ld.get("dynamic_enabled") if "dynamic_enabled" in ld else None)
+    privacy = status_data.get("privacy") or {}
+    args.extra_header = [
+        ("method", f"web-calibration points={args.points or 'list'} stabilise={'on' if args.stabilise else 'off'} "
+                   f"generator=deserializer"),
+        ("display_type", info.get("display_type") or "unknown"),
+        ("fpga", fpga or "unknown"),
+        ("hub_version", info.get("hub_version") or "unknown"),
+        ("ld_state", " ".join(f"{k}={v}" for k, v in sorted(ld_controls.items())) or "none"),
+        ("ld_dynamic", ld_dynamic if ld_dynamic is not None else "unknown"),
+        ("privacy_film", "off"),
+        ("privacy_level", privacy.get("level", "none") if isinstance(privacy, dict) else "none"),
+        ("white_point", white_point_line(args.white_point_file)),
+    ]
+    return ld_controls
+
+
 def main():
+    global _reading_guard
     install_signal_handlers()
     args = parse_args()
+    if args.restore_from_record:
+        return restore_from_record(args)
     if not validate_args(args):
         return 2
 
-    display = DispTesterClient(args.disp_host, args.disp_port, args.disp_timeout)
-    if not check_colorimeter_or_report(display, args):
-        return 3
-
-    if args.ascending:
-        steps = build_step_list(min(args.start, args.end), max(args.start, args.end), args.step)
+    hub_mode = args.display == "hub"
+    status = StatusFile(args.status_file) if hub_mode else None
+    hub = HubClient(args.hub_socket) if hub_mode else None
+    if hub_mode:
+        display = HubDisplay(hub, status)
+        args.disptool = ""          # no I2C outside the hub: no disptool chipid fallback
+        args.i2c_temp = False       # the direct 0x66 path is the touch flow's only
+        args.temp_cmd = None
     else:
-        steps = build_step_list(max(args.start, args.end), min(args.start, args.end), args.step)
+        display = DispTesterClient(args.disp_host, args.disp_port, args.disp_timeout)
+    steps = plan_steps(args)
+    if hub_mode and not args.label:
+        # get_calibration_info's "label": what the page and the HAL show for the table
+        args.label = f"web {args.points or 'list'} {datetime.date.today().isoformat()}"
+    if hub_mode:
+        status.update(force=True, phase="colorimeter", points=args.points or "list", rows=len(steps), row=0,
+                      stabilise=bool(args.stabilise), csv=args.output)
+
+    if not check_colorimeter_or_report(display, args):
+        if hub_mode:
+            status.update(force=True, phase="failed", result="no_colorimeter",
+                          reason="no colorimeter on the Pi's USB: plug it in, then start again")
+        return 3
 
     client = None
     recorder = None
@@ -1171,22 +1840,42 @@ def main():
     failed_rows = 0
     suppress_abort_overlay = False
     zero_nits_fallback_used = False
+    started_change = False
+    ld_start = None
+    thermal_limit_min = None
 
     try:
-        client = connect_als(args)
+        client = connect_als(args, HeldAlsClient if hub_mode else None)
 
-        status = client.call("get_status")
-        if not response_ok(status):
-            raise RuntimeError(f"get_status failed: {status}")
-        original_mode = status["data"]["mode"]
-        original_brightness = status["data"]["brightness"]
+        status_reply = client.call("get_status")
+        if not response_ok(status_reply):
+            raise RuntimeError(f"get_status failed: {status_reply}")
+        original_mode = status_reply["data"]["mode"]
+        original_brightness = status_reply["data"]["brightness"]
 
         config = client.call("get_config")
         if response_ok(config):
             output_type = config["data"].get("output_type", "unknown")
+        info = client.call("get_calibration_info")
+        if response_ok(info) and isinstance(info["data"].get("table_path"), str):
+            args.als_table_path = info["data"]["table_path"]
 
         print(f"als-dimmer: output_type={output_type} original mode={original_mode} "
               f"brightness={original_brightness}%", file=sys.stderr)
+
+        if hub_mode:
+            ld_start = hub_preflight(args, hub, client, status_reply["data"])
+            client.take_hold()
+            write_restore_record(args.restore_record, {
+                "mode": original_mode, "brightness": original_brightness, "hold_token": client.token,
+                "pid": os.getpid(), "started_at": time.time()})
+            _tick_hooks.extend([client.tick, display.tick, lambda: status.write()])
+
+            def guard():
+                tick_failure_check()
+                display.check_white()
+            _reading_guard = guard
+        started_change = True
 
         if original_mode != "manual":
             response = client.call("set_mode", mode="manual")
@@ -1194,6 +1883,10 @@ def main():
                 raise RuntimeError(f"set_mode manual failed: {response}")
 
         setup_display(display, args)
+        if hub_mode:
+            status.update(phase="placement")
+            interruptible_sleep(1.0)
+            display.check_white()
 
         if not wait_for_colorimeter_placement(client, display, args):
             aborted_reason = "colorimeter placement check failed"
@@ -1203,11 +1896,27 @@ def main():
         if not validate_output_path(args.output):
             raise RuntimeError(f"cannot write output CSV {args.output}")
 
-        temperature_sampler = setup_temperature_sampler(args)
+        temperature_sampler = hub_temperature_sampler(args, hub) if hub_mode else setup_temperature_sampler(args)
+
+        stabilised = False
+        if hub_mode and args.stabilise and steps:
+            status.update(phase="stabilise", force=True)
+            sinfo = wait_for_stability(client, display, args, status, temperature_sampler, steps[0])
+            stabilised = True
+            args.extra_header.append((
+                "stabilise", f"on method={sinfo['method']} window_s={args.stabilise_window_s:g} "
+                             f"slope_pct_per_min={sinfo['drift_pct_per_min']} waited_s={sinfo['waited_s']} "
+                             f"stable={'yes' if sinfo['stable'] else 'no'}"))
+        elif hub_mode:
+            args.extra_header.append(("stabilise", f"off warmup_seconds={args.warmup_seconds:g}"))
+
+        temp_start = temperature_sampler() if hub_mode else None
+        if hub_mode:
+            args.extra_header.append(("temp_start_c", "" if temp_start is None else f"{temp_start:.1f}"))
         recorder = CsvRecorder(args.output, args, output_type, len(steps))
         recorder.__enter__()
 
-        if args.warmup_seconds > 0 and steps and not stop_requested():
+        if args.warmup_seconds > 0 and steps and not stop_requested() and not stabilised:
             response = client.call("set_brightness", brightness=int(steps[0]))
             if not response_ok(response):
                 raise RuntimeError(f"warmup set_brightness failed: {response}")
@@ -1216,12 +1925,19 @@ def main():
             interruptible_sleep(args.warmup_seconds)
 
         print(f"sweeping {len(steps)} steps -> {args.output}", file=sys.stderr)
+        if hub_mode:
+            status.update(phase="sweep", force=True)
         consecutive_failures = 0
+        prev_good = None
+        good_rows = []
+        sweep_t0 = time.monotonic()
 
         for index, pct in enumerate(steps, start=1):
             if stop_requested():
                 aborted_reason = f"signal {_stop_signal}"
                 break
+            if hub_mode:
+                tick_failure_check()
 
             if not check_colorimeter_still_connected(display, args):
                 aborted_reason = "i1 Display Pro USB colorimeter disconnected"
@@ -1241,6 +1957,10 @@ def main():
                 continue
 
             update_progress(display, args, index, len(steps), int(pct))
+            if hub_mode:
+                done = index - 1
+                eta = (time.monotonic() - sweep_t0) / done * (len(steps) - done) if done else None
+                status.update(row=index, pct=int(pct), eta_s=None if eta is None else round(eta))
 
             if not interruptible_sleep(args.settle_seconds):
                 aborted_reason = f"signal {_stop_signal}"
@@ -1250,6 +1970,22 @@ def main():
                 aborted_reason = "i1 Display Pro USB colorimeter disconnected"
                 suppress_abort_overlay = True
                 break
+
+            if hub_mode:
+                reading_guard()
+                # The thermal limiter cuts the output when hot: rows measured under it would not
+                # describe the panel.
+                st = client.call("get_status")
+                limit = (st.get("data") or {}).get("thermal_limit_percent") if response_ok(st) else None
+                if isinstance(limit, (int, float)):
+                    thermal_limit_min = limit if thermal_limit_min is None else min(thermal_limit_min, limit)
+                    if limit < 100:
+                        raise SweepAbort(f"the thermal limiter cut the backlight to {limit} %: let the display cool "
+                                         "down, then start again")
+                _fpga, ld_now = ld_snapshot(hub)
+                if ld_now != ld_start:
+                    raise SweepAbort("LD / PC changed during the calibration: start again with the settings "
+                                     "the display is used with")
 
             pct_int = int(pct)
             zero_fallback_row = pct_int == 0 and args.zero_nits_on_zero_fail
@@ -1274,6 +2010,31 @@ def main():
                 print("    zero-nits fallback: treating failed 0% spotread as 0.0 nits",
                       file=sys.stderr)
 
+            if hub_mode and collapsed(prev_good, pct_int, nits):
+                print(f"    {pct_int}% -> {nits:.3f} nits collapsed against {prev_good}: re-measuring", file=sys.stderr)
+                reading_guard()      # the source dropped: that is the reason
+                again, more = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout,
+                                           before_attempt=measurement_guard)
+                retries += 1 + more
+                if collapsed(prev_good, pct_int, again):
+                    raise SweepAbort(f"the reading collapsed at {pct_int} % ({again if again is not None else 0:.2f} cd/m2 "
+                                     f"after {prev_good[1]:.1f} at {prev_good[0]} %): the white went dark (the video "
+                                     "source stopped?) or the probe moved")
+                nits = again
+
+            if hub_mode and implausible(good_rows, pct_int, nits, args.plausibility_pct):
+                expected = predicted_nits(good_rows, pct_int)
+                print(f"    {pct_int}% -> {nits:.3f} nits, {expected:.3f} predicted: re-measuring", file=sys.stderr)
+                reading_guard()
+                again, more = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout,
+                                           before_attempt=measurement_guard)
+                retries += 1 + more
+                if implausible(good_rows, pct_int, again, args.plausibility_pct):
+                    raise SweepAbort(f"the reading at {pct_int} % stays off the curve ({again if again is not None else 0:.1f} "
+                                     f"cd/m2, {expected:.1f} predicted): the white flickered, the source dropped or the "
+                                     "probe moved")
+                nits = again
+
             temp = temperature_sampler()
             row_status = "OK" if nits is not None else "FAIL"
 
@@ -1282,8 +2043,15 @@ def main():
                 consecutive_failures += 1
             else:
                 consecutive_failures = 0
+                if pct_int > 0:
+                    prev_good = (pct_int, nits)
+                    good_rows.append((pct_int, nits))
 
             recorder.write_row(pct, nits, row_status, temp, retries)
+            if hub_mode:
+                status.data["readings"].append([pct_int, None if nits is None else round(nits, 4),
+                                                None if temp is None else round(temp, 2)])
+                status.update(force=True)
             nits_text = f"{nits:>9.4f}" if nits is not None else "       NA"
             temp_text = f" temp={temp:.1f}C" if temp is not None else ""
             print(f"  [{index:>3}/{len(steps)}] {pct:>3}% -> nits={nits_text} "
@@ -1292,6 +2060,20 @@ def main():
             if consecutive_failures >= args.max_consecutive_failures:
                 aborted_reason = f"{consecutive_failures} consecutive measurement failures"
                 break
+
+        # How far the panel moved during the sweep: the first step again (calibration-plan.md §5).
+        if hub_mode and args.end_check and not aborted_reason and not stop_requested() and steps:
+            first = next((r for r in status.data["readings"] if r[0] == int(steps[0]) and r[1]), None)
+            response = client.call("set_brightness", brightness=int(steps[0]))
+            if response_ok(response) and interruptible_sleep(args.settle_seconds) and first:
+                reading_guard()
+                again, _ = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout)
+                if again is not None:
+                    drift = (again - first[1]) / first[1] * 100.0
+                    args.end_check_line = f"pct={steps[0]} start={first[1]:.2f} end={again:.2f} drift_pct={drift:+.2f}"
+                    status.update(end_check={"pct": int(steps[0]), "start": round(first[1], 2),
+                                             "end": round(again, 2), "drift_pct": round(drift, 2)})
+                    print(f"end check: {args.end_check_line}", file=sys.stderr)
 
     except ColorimeterDisconnectedError as e:
         aborted_reason = str(e)
@@ -1302,6 +2084,8 @@ def main():
         aborted_reason = str(e)
         print(f"error: {e}", file=sys.stderr)
     finally:
+        _tick_hooks.clear()
+        _reading_guard = None
         rows_written = recorder.rows if recorder else 0
         if recorder:
             if aborted_reason:
@@ -1312,10 +2096,28 @@ def main():
                         "zero_nits_fallback",
                         "spotread_failed_at_0_percent",
                     )
+                if hub_mode:
+                    recorder.write_comment("thermal_limit_percent_min",
+                                           "none" if thermal_limit_min is None else thermal_limit_min)
+                    temp_end = None
+                    try:
+                        temp_end = temperature_sampler()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    recorder.write_comment("temp_end_c", "" if temp_end is None else f"{temp_end:.1f}")
+                    if getattr(args, "end_check_line", None):
+                        recorder.write_comment("end_check", args.end_check_line)
                 recorder.write_comment("completed", "true")
             recorder.__exit__(None, None, None)
 
-        restore_als(client, original_mode, original_brightness, args.no_restore)
+        if hub_mode:
+            display.stop_white()
+        # Nothing to put back when the run stopped before its first change (a refusal).
+        restored = restore_als(client, original_mode, original_brightness, args.no_restore) if started_change else True
+        if hub_mode and client:
+            client.release()
+            if restored or not started_change:
+                remove_restore_record(args.restore_record)
         if client:
             client.close()
 
@@ -1334,7 +2136,18 @@ def main():
                         aborted_reason = f"calibration sanity check failed: {csv_reason}"
                     else:
                         try:
-                            ok, calibration_target, calibration_status = install_calibration(args)
+                            if hub_mode:
+                                status.update(phase="install", force=True)
+                            if hub_mode and args.install_helper:
+                                try:
+                                    out = run_admin_command([args.install_helper, args.output], timeout=60,
+                                                            use_sudo=not args.no_calibration_sudo)
+                                    calibration_target = out.strip().splitlines()[-1] if out.strip() else ""
+                                    ok, calibration_status = True, "installed"
+                                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+                                    ok, calibration_status = False, one_line(getattr(e, "output", None) or str(e), 160)
+                            else:
+                                ok, calibration_target, calibration_status = install_calibration(args)
                             if not ok:
                                 aborted_reason = f"calibration install failed: {calibration_status}"
                         except InterruptedError:
@@ -1366,6 +2179,23 @@ def main():
                     calibration_target=calibration_target,
                     calibration_status=calibration_status,
                 ))
+
+        if hub_mode:
+            restored_text = "mode, brightness and the picture were put back" if restored else \
+                "mode and brightness could not be put back (see the log)"
+            if stop_requested():
+                status.update(force=True, phase="cancelled", result="cancelled", eta_s=None,
+                              reason=f"cancelled; {restored_text}; the table was not changed", rows_done=rows_written)
+            elif aborted_reason:
+                status.update(force=True, phase="failed", result="failed", eta_s=None,
+                              reason=f"{aborted_reason}; {restored_text}; the table was not changed",
+                              rows_done=rows_written)
+            else:
+                status.update(force=True, phase="done", eta_s=None,
+                              result="installed" if args.install_calibration else "complete",
+                              target=calibration_target, rows_done=rows_written, reason=None)
+            if hub:
+                hub.close()
 
     if stop_requested():
         print("stopped by signal; partial CSV preserved", file=sys.stderr)
