@@ -125,7 +125,7 @@ class FakeAls:
             if cmd == "get_calibration_info":
                 return self.ok({"table_path": "/x/calibrations/dimmer_12_3_nq1v1.csv"})
             if cmd == "get_ld_status":
-                return self.ok({"dynamic_enabled": False})
+                return self.ok({"ld": {"available": True, "dynamic_enabled": False}})
             if cmd == "hold":
                 if p.get("token"):
                     if not held or p["token"] != self.token:
@@ -195,10 +195,13 @@ class FakeHub:
             return {"v": 1, "id": req["id"], "ok": False, "error": {"code": "unknown_command"}}
 
 
+# .scale: a factor on every reading from now on; .once: a factor on the next reading only.
 FAKE_SPOTREAD = """#!/bin/sh
 b=$(cat "$FAKE_SPOT_STATE.b"); w=$(cat "$FAKE_SPOT_STATE.white")
 [ -f "$FAKE_SPOT_STATE.dark" ] && w=0
-python3 -c "import sys; b=float(sys.argv[1]); w=int(sys.argv[2]); y=(b*%s if w else 0.30); print('Result is XYZ: 1 2 3, Yxy: %%.4f 0.312 0.333' %% y)" "$b" "$w"
+f=1; [ -f "$FAKE_SPOT_STATE.scale" ] && f=$(cat "$FAKE_SPOT_STATE.scale")
+if [ -f "$FAKE_SPOT_STATE.once" ]; then f=$(cat "$FAKE_SPOT_STATE.once"); rm -f "$FAKE_SPOT_STATE.once"; fi
+python3 -c "import sys; b=float(sys.argv[1]); w=int(sys.argv[2]); f=float(sys.argv[3]); y=(b*%s*f if w else 0.30); print('Result is XYZ: 1 2 3, Yxy: %%.4f 0.312 0.333' %% y)" "$b" "$w" "$f"
 """ % NITS_PER_PCT
 
 
@@ -276,6 +279,11 @@ class SweepHubTest(unittest.TestCase):
                      "# white_point=none", "# thermal_limit_percent_min=100", "# completed=true"):
             self.assertIn(line + "\n", text)
         self.assertNotIn("# unit=", text)                         # no IOC on the NQ1: no unit line (C11)
+        self.assertRegex(text, r"# label=web short \d{4}-\d{2}-\d{2}\n")   # a label for get_calibration_info
+        self.assertIn("# ld_dynamic=False\n", text)
+        self.assertRegex(text, r"# end_check=pct=100 start=1410.00 end=1410.00 drift_pct=\+0.00\n")
+        self.assertIsNone(st["eta_s"])
+        self.assertEqual(st["end_check"]["drift_pct"], 0.0)
         # every write carried the hold's token, and nothing was refused
         self.assertTrue(all(p.get("hold_token") == "t0k3n" or c == "release" for c, p in self.als.writes[:-1]))
         self.assertEqual(self.als.refused, [])
@@ -426,6 +434,48 @@ class SweepHubTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.record))
         self.assertEqual(self.st()["result"], "interrupted")
 
+    def test_a_blip_inside_one_reading_is_re_measured(self):
+        p = self.start()
+        self.wait_rows(6, p)
+        with open(self.state + ".once", "w") as f:
+            f.write("0.67")                                        # .196: 518.8 where 775 was predicted
+        rc, err = self.finish(p)
+        self.assertEqual(rc, 0, err[-2000:])
+        self.assertIn("predicted: re-measuring", err)
+        nits = [r[1] for r in self.st()["readings"]]
+        self.assertTrue(all(abs(n - pct * NITS_PER_PCT) < 0.01 for (pct, n, _t), n in
+                            zip(self.st()["readings"], nits)), "no wrong row kept")
+
+    def test_a_reading_that_stays_off_the_curve_fails(self):
+        p = self.start("--install-calibration", "--no-calibration-sudo")
+        self.wait_rows(6, p)
+        with open(self.state + ".scale", "w") as f:
+            f.write("0.8")
+        rc, err = self.finish(p)
+        self.assertEqual(rc, 1, err[-2000:])
+        self.assertIn("stays off the curve", self.st()["reason"])
+        self.assert_restored()
+
+    def test_validation_rejects_a_table_that_is_not_monotonic(self):
+        class A:
+            placement_check = False
+            placement_min_nits = 250
+        path = os.path.join(self.d, "t.csv")
+        rows = [(100, 1410.0), (50, 705.0), (25, 360.0), (10, 141.0), (0, 0.0)]
+        def write(rr):
+            with open(path, "w") as f:
+                f.write(",".join(sweep.CSV_HEADER) + "\n")
+                for pct, n in rr:
+                    f.write(f"{pct},{n},OK,,0\n")
+        write(rows)
+        self.assertEqual(sweep.validate_sweep_csv(path, [r[0] for r in rows], A()), (True, "ok"))
+        write([(100, 1410.0), (50, 705.0), (25, 760.0), (10, 141.0), (0, 0.0)])
+        ok, why = sweep.validate_sweep_csv(path, [r[0] for r in rows], A())
+        self.assertFalse(ok)
+        self.assertIn("not monotonic", why)
+        write([(100, 1410.0), (50, 705.0), (25, 352.0), (10, 141.2), (1, 14.6), (0, 0.0)])   # noise within 2 %
+        self.assertTrue(sweep.validate_sweep_csv(path, [100, 50, 25, 10, 1, 0], A())[0])
+
     # ------------------------------------------------------------------ pure parts
     def test_steps_collapse_and_stability_rules(self):
         self.assertEqual(len(sweep.SHORT_STEPS), 29)
@@ -436,6 +486,10 @@ class SweepHubTest(unittest.TestCase):
         self.assertTrue(sweep.collapsed(None, 50, 0.34))           # under 1 cd/m2 above 5 %
         self.assertFalse(sweep.collapsed((1, 15.4), 0, 0.0))
         self.assertEqual(sweep.measured_target("/c/calibrations/t.csv"), "/c/calibrations/measured/t.csv")
+        self.assertAlmostEqual(sweep.predicted_nits([(60, 839.1), (65, 909.6)], 55), 768.6, places=1)
+        self.assertTrue(sweep.implausible([(65, 909.6), (60, 839.1)], 55, 518.8, 10))
+        self.assertFalse(sweep.implausible([(65, 909.6), (60, 839.1)], 55, 770.0, 10))
+        self.assertFalse(sweep.implausible([(2, 28.4), (1, 14.6)], 0, 0.0, 10))
         self.assertEqual(sweep.measured_target("/c/calibrations/measured/t.csv"), "/c/calibrations/measured/t.csv")
         flat = [(t * 20.0, 1410.0, 41.5) for t in range(10)]
         self.assertEqual(sweep.stabilise_decision(flat, 180, 0.1, 0.2)[0], True)

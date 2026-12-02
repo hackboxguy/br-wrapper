@@ -919,6 +919,13 @@ def validate_sweep_csv(path, expected_steps, args):
     if len(nits_values) > 1 and max(nits_values) <= min(nits_values):
         return False, "nits did not change across sweep"
 
+    # More brightness never gives less light: a row below one at a lower % (beyond the probe's
+    # noise, 2 % or 0.5 cd/m2) is a bad reading, not the panel.
+    ordered = sorted(nits_by_pct.items())
+    for (p_lo, n_lo), (p_hi, n_hi) in zip(ordered, ordered[1:]):
+        if n_hi < n_lo - max(0.5, n_lo * 0.02):
+            return False, f"not monotonic: {n_hi:.1f} nits at {p_hi} % after {n_lo:.1f} at {p_lo} %"
+
     return True, "ok"
 
 
@@ -1384,6 +1391,33 @@ def collapsed(prev, pct, nits):
     return nits < expected / 4.0
 
 
+def predicted_nits(good, pct):
+    """What the rows measured so far predict at pct: the line through the last two good rows,
+    or the last row scaled through zero when there is only one. None without a row."""
+    if not good:
+        return None
+    if len(good) == 1:
+        p1, n1 = good[-1]
+        return n1 * pct / p1 if p1 > 0 else None
+    (p2, n2), (p1, n1) = good[-2], good[-1]
+    if p1 == p2:
+        return n1
+    return n1 + (n1 - n2) * (pct - p1) / (p1 - p2)
+
+
+def implausible(good, pct, nits, tolerance_pct):
+    """A reading further than tolerance_pct from what its neighbours predict (calibration-plan.md
+    §8; the curves on both rigs are straight within about 1 %): a blip inside one reading, with
+    the source back at both pattern checks, leaves a wrong value that is still far above zero
+    (.196: 518.8 at 55 % where 775 was predicted). Not at 0 %, and never under 0.5 cd/m2 apart."""
+    if tolerance_pct <= 0 or nits is None or pct <= 0:
+        return False
+    expected = predicted_nits(good, pct)
+    if expected is None or expected <= 0:
+        return False
+    return abs(nits - expected) > max(0.5, expected * tolerance_pct / 100.0)
+
+
 def least_squares_slope(points):
     """Slope of y over t (per second) through (t, y) points."""
     n = len(points)
@@ -1698,6 +1732,11 @@ def parse_args():
     hub.add_argument("--stabilise-max-slope", type=float, default=0.1, help="%% of the luminance per minute.")
     hub.add_argument("--stabilise-max-temp-delta", type=float, default=0.2, help="degC over the window.")
     hub.add_argument("--stabilise-max-s", type=float, default=1800.0)
+    hub.add_argument("--plausibility-pct", type=float, default=10.0,
+                     help="hub mode: re-measure a row further than this from what the rows before predict; fail if it "
+                          "stays off. 0 = off.")
+    hub.add_argument("--end-check", action=argparse.BooleanOptionalAction, default=True,
+                     help="hub mode: measure the first step again after the last row and record the drift.")
     hub.add_argument("--install-helper", default="",
                      help="hub mode: install through this fixed root helper (sudo -n HELPER CSV) instead of cp.")
     hub.add_argument("--white-point-file", default=DEFAULT_WHITE_POINT_FILE)
@@ -1736,9 +1775,11 @@ def hub_preflight(args, hub, client, status_data):
     if pat.get("src_video") is False:
         raise SweepAbort("no video from the source: the white needs it (switch the PC or the Pi output on)")
     info = hub_data(hub.call("hub.get_info"), "display-hub did not answer")
-    fpga, ld = ld_snapshot(hub)
+    fpga, ld_controls = ld_snapshot(hub)
     ld_status = client.call("get_ld_status")
-    ld_dynamic = (ld_status.get("data") or {}).get("dynamic_enabled") if response_ok(ld_status) else None
+    ld = (ld_status.get("data") or {}).get("ld") or {} if response_ok(ld_status) else {}
+    ld_dynamic = ("not available" if ld.get("available") is False
+                  else ld.get("dynamic_enabled") if "dynamic_enabled" in ld else None)
     privacy = status_data.get("privacy") or {}
     args.extra_header = [
         ("method", f"web-calibration points={args.points or 'list'} stabilise={'on' if args.stabilise else 'off'} "
@@ -1746,13 +1787,13 @@ def hub_preflight(args, hub, client, status_data):
         ("display_type", info.get("display_type") or "unknown"),
         ("fpga", fpga or "unknown"),
         ("hub_version", info.get("hub_version") or "unknown"),
-        ("ld_state", " ".join(f"{k}={v}" for k, v in sorted(ld.items())) or "none"),
+        ("ld_state", " ".join(f"{k}={v}" for k, v in sorted(ld_controls.items())) or "none"),
         ("ld_dynamic", ld_dynamic if ld_dynamic is not None else "unknown"),
         ("privacy_film", "off"),
         ("privacy_level", privacy.get("level", "none") if isinstance(privacy, dict) else "none"),
         ("white_point", white_point_line(args.white_point_file)),
     ]
-    return ld
+    return ld_controls
 
 
 def main():
@@ -1775,6 +1816,9 @@ def main():
     else:
         display = DispTesterClient(args.disp_host, args.disp_port, args.disp_timeout)
     steps = plan_steps(args)
+    if hub_mode and not args.label:
+        # get_calibration_info's "label": what the page and the HAL show for the table
+        args.label = f"web {args.points or 'list'} {datetime.date.today().isoformat()}"
     if hub_mode:
         status.update(force=True, phase="colorimeter", points=args.points or "list", rows=len(steps), row=0,
                       stabilise=bool(args.stabilise), csv=args.output)
@@ -1885,6 +1929,7 @@ def main():
             status.update(phase="sweep", force=True)
         consecutive_failures = 0
         prev_good = None
+        good_rows = []
         sweep_t0 = time.monotonic()
 
         for index, pct in enumerate(steps, start=1):
@@ -1977,6 +2022,19 @@ def main():
                                      "source stopped?) or the probe moved")
                 nits = again
 
+            if hub_mode and implausible(good_rows, pct_int, nits, args.plausibility_pct):
+                expected = predicted_nits(good_rows, pct_int)
+                print(f"    {pct_int}% -> {nits:.3f} nits, {expected:.3f} predicted: re-measuring", file=sys.stderr)
+                reading_guard()
+                again, more = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout,
+                                           before_attempt=measurement_guard)
+                retries += 1 + more
+                if implausible(good_rows, pct_int, again, args.plausibility_pct):
+                    raise SweepAbort(f"the reading at {pct_int} % stays off the curve ({again if again is not None else 0:.1f} "
+                                     f"cd/m2, {expected:.1f} predicted): the white flickered, the source dropped or the "
+                                     "probe moved")
+                nits = again
+
             temp = temperature_sampler()
             row_status = "OK" if nits is not None else "FAIL"
 
@@ -1987,6 +2045,7 @@ def main():
                 consecutive_failures = 0
                 if pct_int > 0:
                     prev_good = (pct_int, nits)
+                    good_rows.append((pct_int, nits))
 
             recorder.write_row(pct, nits, row_status, temp, retries)
             if hub_mode:
@@ -2001,6 +2060,20 @@ def main():
             if consecutive_failures >= args.max_consecutive_failures:
                 aborted_reason = f"{consecutive_failures} consecutive measurement failures"
                 break
+
+        # How far the panel moved during the sweep: the first step again (calibration-plan.md §5).
+        if hub_mode and args.end_check and not aborted_reason and not stop_requested() and steps:
+            first = next((r for r in status.data["readings"] if r[0] == int(steps[0]) and r[1]), None)
+            response = client.call("set_brightness", brightness=int(steps[0]))
+            if response_ok(response) and interruptible_sleep(args.settle_seconds) and first:
+                reading_guard()
+                again, _ = measure_nits(args.max_retries, args.retry_sleep, args.spotread_timeout)
+                if again is not None:
+                    drift = (again - first[1]) / first[1] * 100.0
+                    args.end_check_line = f"pct={steps[0]} start={first[1]:.2f} end={again:.2f} drift_pct={drift:+.2f}"
+                    status.update(end_check={"pct": int(steps[0]), "start": round(first[1], 2),
+                                             "end": round(again, 2), "drift_pct": round(drift, 2)})
+                    print(f"end check: {args.end_check_line}", file=sys.stderr)
 
     except ColorimeterDisconnectedError as e:
         aborted_reason = str(e)
@@ -2032,6 +2105,8 @@ def main():
                     except Exception:  # noqa: BLE001
                         pass
                     recorder.write_comment("temp_end_c", "" if temp_end is None else f"{temp_end:.1f}")
+                    if getattr(args, "end_check_line", None):
+                        recorder.write_comment("end_check", args.end_check_line)
                 recorder.write_comment("completed", "true")
             recorder.__exit__(None, None, None)
 
@@ -2109,14 +2184,14 @@ def main():
             restored_text = "mode, brightness and the picture were put back" if restored else \
                 "mode and brightness could not be put back (see the log)"
             if stop_requested():
-                status.update(force=True, phase="cancelled", result="cancelled",
+                status.update(force=True, phase="cancelled", result="cancelled", eta_s=None,
                               reason=f"cancelled; {restored_text}; the table was not changed", rows_done=rows_written)
             elif aborted_reason:
-                status.update(force=True, phase="failed", result="failed",
+                status.update(force=True, phase="failed", result="failed", eta_s=None,
                               reason=f"{aborted_reason}; {restored_text}; the table was not changed",
                               rows_done=rows_written)
             else:
-                status.update(force=True, phase="done",
+                status.update(force=True, phase="done", eta_s=None,
                               result="installed" if args.install_calibration else "complete",
                               target=calibration_target, rows_done=rows_written, reason=None)
             if hub:
