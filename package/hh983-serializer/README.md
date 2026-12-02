@@ -110,6 +110,7 @@ use this path.
 | `ots_touch`, `ots_scl_high`, `ots_scl_low` | | 0 | the OTS board's HX8530 touch route and its I²C speed |
 | `ib_touch` | | 0 | mode 2 only: the 17" OLED-IB's HX8530 touch (988 I²C Port 1, phys 0x49 -> host 0x48) through target slot 2, leaving slot 0 to the RH850's 988 alias; also sets the 988 port to the `ots_scl_*` speed and arms REM_INTB |
 | **`diag_min_interval_s`** | **10** | all | the floor on `diag/timing` and `diag/timing_overrides` (below): a real read at most once per this many seconds, at least 2 |
+| **`pattern_timeout_s`** | **300** | all | a `diag/pattern` test pattern ends by itself after this many seconds unless extended (10-3600) |
 
 The update tools (`update-iocs.sh`, `update-fpga.sh`) set `poll_interval_ms=0`, `dtg_recover=0`,
 `wedge_recovery=0` around a write and restore them; the bus check lives inside the poll, so it stops
@@ -158,3 +159,32 @@ enable bit, the override). 48 back-channel transfers. On a 984 or with no deseri
 
 Both answer `-EAGAIN` before the first poll after probe and while a mode-1 recovery settles,
 and `-EBUSY` when a poll iteration holds `diag_lock` for more than 3 s.
+
+**`diag/pattern`** (0644): the deserializer's pattern generator, for display-hub
+`serdes.get_pattern` / `serdes.set_pattern` (display-hub-web `docs/calibration-plan.md` §1.3: the
+brightness calibration's white).
+
+- Write one line: `des <name> [owner=<tag>]`, `off [owner=<tag>]`, `extend [owner=<tag>]`, or
+  `off force`. Names: `checker white black red green blue hgrad-{white,red,green,blue}
+  vgrad-{white,red,green,blue} vcom vcom-alt colorbar`, as `fpdlink-tool.sh`. `ser ...` (the
+  983's generator) is refused with `-EOPNOTSUPP` for now: its off path is a digital reset and an
+  HPD toggle (a hot-plug at a PC), which the driver may not do where the RH850 owns DP HPD.
+- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off`.
+- **On:** DTG page 0x14 offset 0x01 = 0x08 (24 bpp), offset 0x00 = `(id << 3) | 0x05` (enable,
+  free-run), read back. **Off:** both back to 0x08 (the chip's default; **never 0x00**, which
+  corrupts the 988 OLDI / 984 eDP colour-depth path), the deserializer's soft digital reset (0x01 =
+  0x01, registers kept), 0.5 s. The PC or Pi picture comes back with no hot-plug at the source
+  (.196 and .19, 2026-12-02: within 4 s).
+- **Ends by itself** after `pattern_timeout_s` (`extend` restarts it), with no display-hub or
+  gateway running; at module remove; at a mode-1 FPD-Link loss (`last_end=link_lost`, and the
+  off sequence is written once the deserializer answers again: `off_pending=1` until then).
+  Registers do not survive a reboot.
+- **Owner:** a change by another owner than the one that started the pattern is `-EBUSY`, except
+  `off force`. The tag lives in the driver, so it outlives a display-hub restart.
+- **Guards while on** (and while an off is owed, and for 5 polls after an off): the DTG wedge
+  check, the DP kick, the SINK-event and blind recoveries, and the mode-0 stream cut are
+  suspended; the FPD-Link loss check and the bus check are kept. A mode-1 video event that
+  arrives meanwhile is logged, and the recovery it would have caused runs once after the pattern.
+- Refused with `-EAGAIN` while the driver is settling (as `diag/timing`), `-ENODEV` while the
+  deserializer does not answer, `-ENOENT` for `extend` with nothing on, `-EBUSY` after 3 s of
+  `diag_lock`.

@@ -504,6 +504,10 @@ static int diag_min_interval_s = 10;
 module_param(diag_min_interval_s, int, 0644);
 MODULE_PARM_DESC(diag_min_interval_s, "Minimum seconds between real diag/timing reads (default 10, at least 2)");
 
+static int pattern_timeout_s = 300;
+module_param(pattern_timeout_s, int, 0644);
+MODULE_PARM_DESC(pattern_timeout_s, "A diag/pattern test pattern ends by itself after this many seconds unless extended (default 300; 10-3600)");
+
 static int bus_recover = 1;
 module_param(bus_recover, int, 0644);
 MODULE_PARM_DESC(bus_recover, "Mode 1: 1 = watch the 988 port-0 I2C bus through the FPGA and digital-reset the 988 when it wedges (default); 0 = off");
@@ -746,7 +750,28 @@ struct hh983_data {
 		unsigned long at;    /* jiffies of the real read */
 		bool valid;
 	} snap_timing, snap_overrides;
+	/* diag/pattern: the deserializer's pattern generator (hh983_pat_*) */
+	u8 pat_des;                  /* the generator's control value while a pattern is on, 0 = off */
+	const char *pat_name;        /* its name while on */
+	char pat_owner[16];          /* who started it ("" = nobody named) */
+	unsigned long pat_until;     /* jiffies: when the timeout ends it */
+	unsigned int pat_count;      /* patterns started since load */
+	const char *pat_last_end;    /* why the last one ended: off, timeout, link_lost, remove, error */
+	bool pat_off_pending;        /* ended by a link loss: off is written once the deserializer answers */
+	int pat_cooldown;            /* polls after an off before the guards resume */
+	bool pat_missed_video;       /* mode 1: a video event came while suspended: one recovery afterwards */
+	struct delayed_work pat_work;/* the timeout */
 };
+
+/* diag/pattern (see there): while a deserializer test pattern is on, while its off sequence is
+ * still owed after a link loss, and for a few polls after it, every guard that would reset or
+ * re-train something is suspended. Link-loss detection is kept. */
+static bool hh983_pat_guards_off(const struct hh983_data *data)
+{
+	return data->pat_des || data->pat_off_pending || data->pat_cooldown > 0;
+}
+static void hh983_pat_link_lost(struct hh983_data *data);
+static void hh983_pat_link_back(struct hh983_data *data);
 
 static int hh983_write_reg(struct i2c_client *client, u8 reg, u8 value)
 {
@@ -1899,7 +1924,8 @@ static void hh983_des988_dtg_work_fn(struct work_struct *work)
 	struct hh983_data *data = container_of(work, struct hh983_data,
 					       link_work.work);
 
-	hh983_des988_check_dtg(data);
+	if (!hh983_pat_guards_off(data))        /* no DTG pulse under a test pattern */
+		hh983_des988_check_dtg(data);
 
 	if (poll_interval_ms > 0)
 		schedule_delayed_work(&data->link_work,
@@ -1939,6 +1965,10 @@ static void hh983_dp_guard_work_fn(struct work_struct *work)
 	struct i2c_client *client = data->client;
 	int vp_sts;
 	bool synced;
+
+	/* A test pattern is on (diag/pattern): no cut, restore, kick or DTG pulse under it. */
+	if (hh983_pat_guards_off(data))
+		goto resched;
 
 	vp_sts = hh983_ind_read(client, SER_IND_PAGE_VP, SER_VP0_STS);
 	if (vp_sts < 0)
@@ -2568,11 +2598,23 @@ static void hh983_link_work_fn(struct work_struct *work)
 		goto resched;
 	}
 
+	/* A video event came while a test pattern was on: the recovery it asked for, now. */
+	if (data->pat_missed_video && !hh983_pat_guards_off(data)) {
+		data->pat_missed_video = false;
+		dev_notice(&client->dev,
+			   "Test pattern over: running the recovery a video event asked for during it\n");
+		hh983_recover_link(data);
+		data->link_up = true;
+		data->down_count = 0;
+		data->recovery_cooldown = 5;
+		goto resched;
+	}
+
 	/* Not CS1.0: 0x194 is not the sink cause register there (dp_events);
 	 * link_up stays true, so the blind recovery below never fires either.
 	 * What that silicon does need is a kick when the DP RX never trains. */
 	if (!data->dp_events) {
-		if (hh983_dp_kick(data))
+		if (!hh983_pat_guards_off(data) && hh983_dp_kick(data))
 			goto resched;
 		goto checks;
 	}
@@ -2591,6 +2633,21 @@ static void hh983_link_work_fn(struct work_struct *work)
 			 (sink_cause & 0x04) ? "NO_VIDEO " : "",
 			 (sink_cause & 0x02) ? "VIDEO_DETECT " : "",
 			 (sink_cause & 0x01) ? "MODE_CHANGE " : "");
+
+		/* A test pattern is on: no recovery now (it would reset the 983 and pulse the
+		 * display board under the pattern); one runs after the pattern if video came. */
+		if (hh983_pat_guards_off(data)) {
+			if (sink_cause & 0x04)
+				data->link_up = false;
+			if (sink_cause & 0x03) {
+				data->link_up = true;
+				data->pat_missed_video = true;
+			}
+			data->down_count = 0;
+			dev_notice(&client->dev, "Test pattern on: no recovery now%s\n",
+				   data->pat_missed_video ? ", one after the pattern" : "");
+			goto checks;
+		}
 
 		if (sink_cause & 0x04) {
 			/* NO_VIDEO: DP source stopped sending video */
@@ -2633,7 +2690,7 @@ static void hh983_link_work_fn(struct work_struct *work)
 	 * with no SINK events, try recovery anyway. Harmless if cable
 	 * is still out (no source to train with).
 	 */
-	if (!data->link_up) {
+	if (!data->link_up && !hh983_pat_guards_off(data)) {
 		data->down_count++;
 		if (data->down_count >= 10) {
 			dev_notice(&client->dev,
@@ -2649,13 +2706,16 @@ checks:
 	/* Video is up and no recovery is settling: the failure left to look for
 	 * is the 988 DTG wedging under us, which this monitor is blind to
 	 * because it watches SINK video events and a wedge produces none. */
-	if (hh983_fpd_link_check(data))
+	if (hh983_fpd_link_check(data)) {
+		hh983_pat_link_lost(data);      /* a test pattern on it has ended */
 		goto resched;                   /* FPD-Link down: nothing behind the 988 is reachable */
+	}
+	hh983_pat_link_back(data);              /* an off sequence owed since a link loss */
 
 	/* The 988 answered: is the bus behind it alive? */
 	hh983_bus_check(data);
 
-	if (data->link_up && data->recovery_cooldown == 0)
+	if (data->link_up && data->recovery_cooldown == 0 && !hh983_pat_guards_off(data))
 		hh983_des988_check_dtg(data);
 
 resched:
@@ -3538,12 +3598,305 @@ static ssize_t timing_overrides_show(struct device *dev, struct device_attribute
 	return hh983_diag_show(data, buf, &data->snap_overrides, hh983_diag_overrides);
 }
 
+/* ---- diag/pattern: the deserializer's pattern generator (display-hub serdes.*_pattern) --------
+ *
+ * Write one line:
+ *   des <name> [owner=<tag>]   turn the deserializer's generator on with <name>
+ *   off [owner=<tag>]          turn it off
+ *   extend [owner=<tag>]       restart the timeout
+ *   off force                  turn it off whoever started it
+ * Read: des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<why|-> off_pending=<0|1> ser=off
+ *
+ * The 983's own generator ("ser ...") is refused (-EOPNOTSUPP) for now: its off path is a digital
+ * reset and an HPD toggle, which a PC sees as a hot-plug, and where the RH850 owns DP HPD the
+ * driver may not do it (display-hub-web diagnostics-plan.md §3.2, calibration-plan.md §1.3).
+ *
+ * On: the config register to 0x08 (24 bpp), then the control register to (id << 3) | 0x05
+ * (enable, free-run), read back. Off: both back to 0x08, the chip's default -- never 0x00, which
+ * corrupts the 988's OLDI / the 984's eDP colour-depth path -- then the deserializer's soft digital
+ * reset (registers kept) and 0.5 s. That brings the incoming FPD-Link video back with no hot-plug
+ * at the source (14.6" .196, 2026-12-02: the PC's desktop back within 4 s). The values are the
+ * ones fpdlink-tool.sh uses.
+ *
+ * A pattern ends by itself after pattern_timeout_s; "extend" restarts that time. A change by
+ * another owner than the one that started it is -EBUSY, except "off force". The owner tag lives
+ * here, so it outlives a display-hub restart. While a pattern is on, hh983_pat_guards_off()
+ * suspends the guards that reset or re-train; a mode-1 FPD-Link loss ends the pattern
+ * ("link_lost"), and the generator is turned off once the deserializer answers again.
+ * Refused with -EAGAIN while the driver is settling (as diag/timing) and -ENODEV while the
+ * deserializer does not answer. Locking: diag_lock, as every poll iteration; each indirect write
+ * is one bus-locked sequence (hh983_deser_ind_write).
+ */
+#define DES_PATGEN_PAGE     0x14  /* the deserializer's pattern generator (script byte 0x50) */
+#define DES_PATGEN_CTL      0x00
+#define DES_PATGEN_CFG      0x01
+#define DES_PATGEN_DEFAULT  0x08
+#define PAT_COOLDOWN_POLLS  5
+
+static const struct {
+	const char *name;
+	u8 val;
+} hh983_patterns[] = {
+	{ "checker", 0x05 }, { "white", 0x0D }, { "black", 0x15 }, { "red", 0x1D },
+	{ "green", 0x25 }, { "blue", 0x2D }, { "hgrad-white", 0x35 }, { "hgrad-red", 0x3D },
+	{ "hgrad-green", 0x45 }, { "hgrad-blue", 0x4D }, { "vgrad-white", 0x55 },
+	{ "vgrad-red", 0x5D }, { "vgrad-green", 0x65 }, { "vgrad-blue", 0x6D }, { "vcom", 0x7D },
+	{ "vcom-alt", 0x85 }, { "colorbar", 0x95 },
+};
+
+static unsigned int hh983_pat_timeout(void)
+{
+	return clamp_val(pattern_timeout_s, 10, 3600);
+}
+
+static int hh983_pat_write_off(struct hh983_data *data)
+{
+	struct i2c_client *client = data->client;
+	int ret;
+
+	ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL,
+				    DES_PATGEN_DEFAULT);
+	if (ret == 0)
+		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
+					    DES_PATGEN_DEFAULT);
+	if (ret == 0)
+		ret = hh983_write_deser_reg(client, data->deser_addr, DES984_RESET_CTL,
+					    DES984_DIGITAL_RESET);
+	if (ret == 0)
+		msleep(500);
+	return ret;
+}
+
+/* End the pattern that is on. Caller holds diag_lock. */
+static void hh983_pat_end(struct hh983_data *data, const char *why)
+{
+	struct device *dev = &data->client->dev;
+
+	if (!data->pat_des)
+		return;
+	cancel_delayed_work(&data->pat_work);
+	data->pat_des = 0;
+	data->pat_last_end = why;
+	if (hh983_pat_write_off(data) < 0) {
+		data->pat_off_pending = true;
+		dev_warn(dev, "test pattern %s ended (%s), but the deserializer did not take the off sequence: retried while polling\n",
+			 data->pat_name, why);
+		return;
+	}
+	data->pat_cooldown = PAT_COOLDOWN_POLLS;
+	dev_info(dev, "test pattern %s off (%s)\n", data->pat_name, why);
+}
+
+/* Mode-1 poll, FPD-Link down. Caller holds diag_lock. */
+static void hh983_pat_link_lost(struct hh983_data *data)
+{
+	if (!data->pat_des)
+		return;
+	cancel_delayed_work(&data->pat_work);
+	data->pat_des = 0;
+	data->pat_last_end = "link_lost";
+	data->pat_off_pending = true;
+	dev_notice(&data->client->dev,
+		   "test pattern %s ended: FPD-Link lost; the generator is turned off once the deserializer answers\n",
+		   data->pat_name);
+}
+
+/* Write an off sequence owed since a link loss. Caller holds diag_lock. */
+static void hh983_pat_link_back(struct hh983_data *data)
+{
+	if (!data->pat_off_pending || hh983_pat_write_off(data) < 0)
+		return;
+	data->pat_off_pending = false;
+	data->pat_cooldown = PAT_COOLDOWN_POLLS;
+	dev_info(&data->client->dev, "test pattern generator off after the deserializer answered again\n");
+}
+
+static void hh983_pat_timeout_fn(struct work_struct *work)
+{
+	struct hh983_data *data = container_of(work, struct hh983_data, pat_work.work);
+
+	mutex_lock(&data->diag_lock);
+	if (data->pat_des && time_after_eq(jiffies, data->pat_until))
+		hh983_pat_end(data, "timeout");
+	mutex_unlock(&data->diag_lock);
+}
+
+/* diag_lock for a sysfs handler: at most 3 s, as hh983_diag_show. */
+static int hh983_diag_lock_user(struct hh983_data *data)
+{
+	unsigned long end = jiffies + 3 * HZ;
+
+	while (!mutex_trylock(&data->diag_lock)) {
+		if (time_after(jiffies, end))
+			return -EBUSY;
+		if (msleep_interruptible(20))
+			return -EINTR;
+	}
+	return 0;
+}
+
+static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct hh983_data *data = i2c_get_clientdata(to_i2c_client(dev));
+	unsigned long left = 0;
+	ssize_t n;
+	int ret;
+
+	if (!data)
+		return -ENODEV;
+	ret = hh983_diag_lock_user(data);
+	if (ret)
+		return ret;
+	if (data->pat_des && time_before(jiffies, data->pat_until))
+		left = (data->pat_until - jiffies + HZ - 1) / HZ;
+	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off\n",
+		      data->pat_des ? data->pat_name : "off",
+		      data->pat_des && data->pat_owner[0] ? data->pat_owner : "-",
+		      left, data->pat_count, data->pat_last_end ? data->pat_last_end : "-",
+		      data->pat_off_pending ? 1 : 0);
+	mutex_unlock(&data->diag_lock);
+	return n;
+}
+
+static bool hh983_owner_ok(const char *s)
+{
+	size_t i, n = strlen(s);
+
+	if (n == 0 || n >= sizeof(((struct hh983_data *)0)->pat_owner))
+		return false;
+	for (i = 0; i < n; i++)
+		if (!isalnum(s[i]) && s[i] != '-' && s[i] != '_')
+			return false;
+	return true;
+}
+
+static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct hh983_data *data = i2c_get_clientdata(to_i2c_client(dev));
+	struct i2c_client *client;
+	char line[80], *p, *tok, *cmd, *name = NULL;
+	const char *owner = "";
+	bool force = false;
+	int i, ret, rb;
+	u8 val = 0;
+
+	if (!data || !data->initialized)
+		return -ENODEV;
+	client = data->client;
+	if (count >= sizeof(line))
+		return -EINVAL;
+	memcpy(line, buf, count);
+	line[count] = '\0';
+	p = strim(line);
+	cmd = strsep(&p, " \t");
+	if (!cmd || !*cmd)
+		return -EINVAL;
+	if (!strcmp(cmd, "des")) {
+		name = strsep(&p, " \t");
+		if (!name || !*name)
+			return -EINVAL;
+	} else if (!strcmp(cmd, "ser")) {
+		return -EOPNOTSUPP;
+	} else if (strcmp(cmd, "off") && strcmp(cmd, "extend")) {
+		return -EINVAL;
+	}
+	while ((tok = strsep(&p, " \t")) != NULL) {
+		if (!*tok)
+			continue;
+		if (!strncmp(tok, "owner=", 6) && hh983_owner_ok(tok + 6))
+			owner = tok + 6;
+		else if (!strcmp(tok, "force") && !strcmp(cmd, "off"))
+			force = true;
+		else
+			return -EINVAL;
+	}
+	if (name) {
+		for (i = 0; i < ARRAY_SIZE(hh983_patterns); i++)
+			if (!strcmp(name, hh983_patterns[i].name))
+				break;
+		if (i == ARRAY_SIZE(hh983_patterns))
+			return -EINVAL;
+		val = hh983_patterns[i].val;
+		name = (char *)hh983_patterns[i].name;
+	}
+
+	ret = hh983_diag_lock_user(data);
+	if (ret)
+		return ret;
+
+	if (!strcmp(cmd, "off")) {
+		if (data->pat_des && !force && strcmp(owner, data->pat_owner))
+			ret = -EBUSY;
+		else if (data->pat_des)
+			hh983_pat_end(data, "off");
+		else
+			hh983_pat_link_back(data);
+		goto out;
+	}
+	if (!strcmp(cmd, "extend")) {
+		if (!data->pat_des) {
+			ret = -ENOENT;          /* nothing on (ended by timeout, off or a link loss) */
+		} else if (strcmp(owner, data->pat_owner)) {
+			ret = -EBUSY;
+		} else {
+			data->pat_until = jiffies + hh983_pat_timeout() * HZ;
+			mod_delayed_work(system_wq, &data->pat_work, hh983_pat_timeout() * HZ);
+		}
+		goto out;
+	}
+
+	/* des <name> */
+	if (data->pat_des && strcmp(owner, data->pat_owner)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!hh983_diag_steady(data)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (data->pat_off_pending)
+		hh983_pat_link_back(data);
+	if (data->pat_off_pending || (data->mode == 1 && (data->fpd_fail || data->fpd_unreachable))) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
+				    DES_PATGEN_DEFAULT);
+	if (ret == 0)
+		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL, val);
+	rb = ret == 0 ? hh983_deser_ind_read(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL) : ret;
+	if (ret < 0 || rb != val) {
+		dev_warn(&client->dev, "test pattern %s: the deserializer did not take it (%d, read back %d)\n",
+			 name, ret, rb);
+		/* Leave nothing half on: the off sequence, as after any pattern. */
+		data->pat_des = val;
+		data->pat_name = name;
+		hh983_pat_end(data, "error");
+		ret = ret < 0 ? ret : -EIO;
+		goto out;
+	}
+	data->pat_des = val;
+	data->pat_name = name;
+	strscpy(data->pat_owner, owner, sizeof(data->pat_owner));
+	data->pat_count++;
+	data->pat_until = jiffies + hh983_pat_timeout() * HZ;
+	mod_delayed_work(system_wq, &data->pat_work, hh983_pat_timeout() * HZ);
+	dev_info(&client->dev, "test pattern %s on the deserializer (owner %s, ends in %u s unless extended)\n",
+		 name, owner[0] ? owner : "-", hh983_pat_timeout());
+out:
+	mutex_unlock(&data->diag_lock);
+	return ret < 0 ? ret : count;
+}
+
 static DEVICE_ATTR_RO(timing);
 static DEVICE_ATTR_RO(timing_overrides);
+static DEVICE_ATTR_RW(pattern);
 
 static struct attribute *hh983_diag_attrs[] = {
 	&dev_attr_timing.attr,
 	&dev_attr_timing_overrides.attr,
+	&dev_attr_pattern.attr,
 	NULL,
 };
 
@@ -3561,6 +3914,10 @@ static void hh983_poll_work_fn(struct work_struct *work)
 	mutex_lock(&data->diag_lock);
 	data->poll_fn(work);
 	data->polls++;
+	if (data->mode != 1)
+		hh983_pat_link_back(data);      /* mode 1 does it after its link check */
+	if (!data->pat_des && !data->pat_off_pending && data->pat_cooldown > 0)
+		data->pat_cooldown--;
 	mutex_unlock(&data->diag_lock);
 }
 
@@ -3582,6 +3939,7 @@ static int hh983_probe(struct i2c_client *client, const struct i2c_device_id *id
 	data->client = client;
 	data->deser_addr = 0x2C;  /* Default deserializer address */
 	mutex_init(&data->diag_lock);
+	INIT_DELAYED_WORK(&data->pat_work, hh983_pat_timeout_fn);
 	data->mode = config_mode;
 	i2c_set_clientdata(client, data);
 
@@ -3741,6 +4099,15 @@ static void hh983_remove(struct i2c_client *client)
 	if (data && data->diag_group) {
 		sysfs_remove_group(&client->dev.kobj, &hh983_diag_group);
 		data->diag_group = false;
+	}
+	/* A test pattern still on: off before the driver goes (its timeout would go with it). */
+	if (data) {
+		cancel_delayed_work_sync(&data->pat_work);
+		if (data->initialized && data->pat_des) {
+			mutex_lock(&data->diag_lock);
+			hh983_pat_end(data, "remove");
+			mutex_unlock(&data->diag_lock);
+		}
 	}
 
 	if (data && data->initialized) {
