@@ -175,6 +175,11 @@ brightness calibration's white).
   independent of the source:** on .196 (2026-12-02) the panel went dark (0.55 cd/m²) with
   `des=white` still on when the PC put its output into power save. A user of the white watches
   `src_video` and stops when it drops; the driver keeps the pattern state as it is.
+  **Once dark, it stays dark:** when the source came back (`src_video` 1 again) the panel stayed
+  dark (0.34 cd/m²) with the pattern still on; only `off` brought the picture back (.196,
+  2026-12-02). So `src_video` back at 1 does not mean the white is back, and a short blip between
+  two reads leaves `src_video` 1 at both over a dark panel: a user of the white must also check
+  what it measures. After any drop: `off`, then `des` again.
 - **On:** DTG page 0x14 offset 0x01 = 0x08 (24 bpp), offset 0x00 = `(id << 3) | 0x05` (enable,
   free-run), read back. **Off:** both back to 0x08 (the chip's default; **never 0x00**, which
   corrupts the 988 OLDI / 984 eDP colour-depth path), the deserializer's soft digital reset (0x01 =
