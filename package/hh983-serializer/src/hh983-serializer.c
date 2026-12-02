@@ -3606,6 +3606,13 @@ static ssize_t timing_overrides_show(struct device *dev, struct device_attribute
  *   extend [owner=<tag>]       restart the timeout
  *   off force                  turn it off whoever started it
  * Read: des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<why|-> off_pending=<0|1> ser=off
+ *       src_video=<0|1|?>
+ *
+ * src_video: the 983's VP0 is synced to incoming DP video (VP page 0x30 bit 0; one local indirect
+ * read per read of this file, "?" when it fails). It matters because the deserializer's white is
+ * NOT independent of the source: on .196 (14.6", Spartan-7, 2026-12-02) the panel went dark
+ * (0.55 cd/m2) with des=white still on when the PC put its output into power save. So a user of
+ * the white (the calibration sweep) watches src_video and stops when it drops.
  *
  * The 983's own generator ("ser ...") is refused (-EOPNOTSUPP) for now: its off path is a digital
  * reset and an HPD toggle, which a PC sees as a hot-plug, and where the RH850 owns DP HPD the
@@ -3740,7 +3747,7 @@ static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, c
 	struct hh983_data *data = i2c_get_clientdata(to_i2c_client(dev));
 	unsigned long left = 0;
 	ssize_t n;
-	int ret;
+	int ret, vp;
 
 	if (!data)
 		return -ENODEV;
@@ -3749,11 +3756,12 @@ static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, c
 		return ret;
 	if (data->pat_des && time_before(jiffies, data->pat_until))
 		left = (data->pat_until - jiffies + HZ - 1) / HZ;
-	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off\n",
+	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
+	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s\n",
 		      data->pat_des ? data->pat_name : "off",
 		      data->pat_des && data->pat_owner[0] ? data->pat_owner : "-",
 		      left, data->pat_count, data->pat_last_end ? data->pat_last_end : "-",
-		      data->pat_off_pending ? 1 : 0);
+		      data->pat_off_pending ? 1 : 0, vp < 0 ? "?" : (vp & 0x01) ? "1" : "0");
 	mutex_unlock(&data->diag_lock);
 	return n;
 }

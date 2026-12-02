@@ -169,7 +169,12 @@ brightness calibration's white).
   vgrad-{white,red,green,blue} vcom vcom-alt colorbar`, as `fpdlink-tool.sh`. `ser ...` (the
   983's generator) is refused with `-EOPNOTSUPP` for now: its off path is a digital reset and an
   HPD toggle (a hot-plug at a PC), which the driver may not do where the RH850 owns DP HPD.
-- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off`.
+- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off src_video=<0|1|?>`.
+- **`src_video`**: the 983's VP0 is synced to incoming DP video (VP page 0x30 bit 0, one local
+  indirect read per read of the file; `?` when it fails). **The deserializer's white is not
+  independent of the source:** on .196 (2026-12-02) the panel went dark (0.55 cd/m²) with
+  `des=white` still on when the PC put its output into power save. A user of the white watches
+  `src_video` and stops when it drops; the driver keeps the pattern state as it is.
 - **On:** DTG page 0x14 offset 0x01 = 0x08 (24 bpp), offset 0x00 = `(id << 3) | 0x05` (enable,
   free-run), read back. **Off:** both back to 0x08 (the chip's default; **never 0x00**, which
   corrupts the 988 OLDI / 984 eDP colour-depth path), the deserializer's soft digital reset (0x01 =
