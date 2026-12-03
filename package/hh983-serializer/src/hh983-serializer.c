@@ -766,6 +766,7 @@ struct hh983_data {
 	u8 pat_dtg_saved[17];        /* P20 0x20..0x30 as found (DTG_CTL, then the programmed block) */
 	u8 pat_dtg_reset;            /* P20 0x32 as found */
 	const char *pat_timing;      /* "measured", "programmed" (983 VP0) or "external" (source timing) */
+	bool pat_reset_owed;         /* off skipped the 988 soft reset (no source video): done once VP0 syncs */
 };
 
 /* diag/pattern (see there): while a deserializer test pattern is on, while its off sequence is
@@ -3611,7 +3612,10 @@ static ssize_t timing_overrides_show(struct device *dev, struct device_attribute
  *   extend [owner=<tag>]       restart the timeout
  *   off force                  turn it off whoever started it
  * Read: des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<why|-> off_pending=<0|1> ser=off
- *       src_video=<0|1|?>
+ *       src_video=<0|1|?> timing=<measured|programmed|external|-> reset_owed=<0|1>
+ *
+ * reset_owed: the last off found no source video and skipped the 988 soft reset (see
+ * hh983_pat_soft_reset); the poll does it once VP0 syncs.
  *
  * src_video: the 983's VP0 is synced to incoming DP video (VP page 0x30 bit 0; one local indirect
  * read per read of this file, "?" when it fails). It matters because the deserializer's white is
@@ -3822,6 +3826,55 @@ static int hh983_pat_own_timing(struct hh983_data *data)
 	return ret;
 }
 
+/* The 983's VP0 sees source video (local read; an error counts as no). */
+static bool hh983_pat_src_video(struct hh983_data *data)
+{
+	int vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
+
+	return vp >= 0 && (vp & 0x01);
+}
+
+/* The 988 soft reset that ends a pattern. It brings incoming video back to the panel, but a 988
+ * reset with no video since leaves the display in its own test sequence, and nothing on the 988
+ * brings it out (.19, 2026-12-03: DTG watchdog, OLDI re-align, OLDI PLL reset, patgen timing all
+ * tried). So without source video it is not done here: it is owed, and the poll does it once VP0
+ * syncs (hh983_pat_owed_reset). */
+static int hh983_pat_soft_reset(struct hh983_data *data)
+{
+	int ret;
+
+	if (!hh983_pat_src_video(data)) {
+		if (!data->pat_reset_owed)
+			dev_info(&data->client->dev,
+				 "test pattern off: no source video, the deserializer reset waits for it\n");
+		data->pat_reset_owed = true;
+		return 0;
+	}
+	ret = hh983_write_deser_reg(data->client, data->deser_addr, DES984_RESET_CTL,
+				    DES984_DIGITAL_RESET);
+	if (ret == 0) {
+		data->pat_reset_owed = false;
+		msleep(500);
+	}
+	return ret;
+}
+
+/* Poll, no pattern on and no off owed: the reset an off skipped, once the source sends. Guards
+ * stay suspended for the cooldown after it, as after any off. Caller holds diag_lock. */
+static void hh983_pat_owed_reset(struct hh983_data *data)
+{
+	if (!data->pat_reset_owed || data->pat_des || data->pat_off_pending)
+		return;
+	if (data->mode == 1 && (data->fpd_fail || data->fpd_unreachable))
+		return;
+	if (!hh983_pat_src_video(data))
+		return;
+	if (hh983_pat_soft_reset(data) < 0)
+		return;                              /* still owed: the next poll tries again */
+	data->pat_cooldown = PAT_COOLDOWN_POLLS;
+	dev_info(&data->client->dev, "source video back: the deserializer reset owed since the pattern's off is done\n");
+}
+
 static int hh983_pat_write_off(struct hh983_data *data)
 {
 	struct i2c_client *client = data->client;
@@ -3835,10 +3888,7 @@ static int hh983_pat_write_off(struct hh983_data *data)
 	if (ret == 0)
 		ret = hh983_pat_restore_timing(data);      /* the DTG's source back before the reset */
 	if (ret == 0)
-		ret = hh983_write_deser_reg(client, data->deser_addr, DES984_RESET_CTL,
-					    DES984_DIGITAL_RESET);
-	if (ret == 0)
-		msleep(500);
+		ret = hh983_pat_soft_reset(data);         /* or owed until the source sends */
 	return ret;
 }
 
@@ -3925,12 +3975,13 @@ static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, c
 	if (data->pat_des && time_before(jiffies, data->pat_until))
 		left = (data->pat_until - jiffies + HZ - 1) / HZ;
 	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
-	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s timing=%s\n",
+	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s timing=%s reset_owed=%d\n",
 		      data->pat_des ? data->pat_name : "off",
 		      data->pat_des && data->pat_owner[0] ? data->pat_owner : "-",
 		      left, data->pat_count, data->pat_last_end ? data->pat_last_end : "-",
 		      data->pat_off_pending ? 1 : 0, vp < 0 ? "?" : (vp & 0x01) ? "1" : "0",
-		      data->pat_des && data->pat_timing ? data->pat_timing : "-");
+		      data->pat_des && data->pat_timing ? data->pat_timing : "-",
+		      data->pat_reset_owed ? 1 : 0);
 	mutex_unlock(&data->diag_lock);
 	return n;
 }
@@ -4093,6 +4144,7 @@ static void hh983_poll_work_fn(struct work_struct *work)
 	struct hh983_data *data = container_of(work, struct hh983_data, link_work.work);
 
 	mutex_lock(&data->diag_lock);
+	hh983_pat_owed_reset(data);             /* before the guards look at the returned video */
 	data->poll_fn(work);
 	data->polls++;
 	if (data->mode != 1)
