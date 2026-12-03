@@ -767,6 +767,10 @@ struct hh983_data {
 	u8 pat_dtg_reset;            /* P20 0x32 as found */
 	const char *pat_timing;      /* "measured", "programmed" (983 VP0) or "external" (source timing) */
 	bool pat_reset_owed;         /* off skipped the 988 soft reset (no source video): done once VP0 syncs */
+	/* The 983 generator's kick-start (hh983_pat_kick_on): its two registers as found */
+	bool pat_kick_held;          /* the 983 generator is on for a kick-start: restore owed */
+	u8 pat_kick_ctl, pat_kick_cfg;
+	const char *pat_start;       /* "source" (video was there) or "kick" (983 generator started it) */
 };
 
 /* diag/pattern (see there): while a deserializer test pattern is on, while its off sequence is
@@ -774,7 +778,7 @@ struct hh983_data {
  * re-train something is suspended. Link-loss detection is kept. */
 static bool hh983_pat_guards_off(const struct hh983_data *data)
 {
-	return data->pat_des || data->pat_off_pending || data->pat_cooldown > 0;
+	return data->pat_des || data->pat_off_pending || data->pat_cooldown > 0 || data->pat_kick_held;
 }
 static void hh983_pat_link_lost(struct hh983_data *data);
 static void hh983_pat_link_back(struct hh983_data *data);
@@ -3612,7 +3616,11 @@ static ssize_t timing_overrides_show(struct device *dev, struct device_attribute
  *   extend [owner=<tag>]       restart the timeout
  *   off force                  turn it off whoever started it
  * Read: des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<why|-> off_pending=<0|1> ser=off
- *       src_video=<0|1|?> timing=<measured|programmed|external|-> reset_owed=<0|1>
+ *       src_video=<0|1|?> timing=<measured|programmed|external|-> start=<source|kick|-> reset_owed=<0|1>
+ *       kick_owed=<0|1>
+ *
+ * start: kick when the pattern started with no source video and the 983's generator gave the 988
+ * its first frames (hh983_pat_kick_on); kick_owed: that generator's restore failed and is retried.
  *
  * reset_owed: the last off found no source video and skipped the 988 soft reset (see
  * hh983_pat_soft_reset); the poll does it once VP0 syncs.
@@ -3770,7 +3778,7 @@ static int hh983_pat_restore_timing(struct hh983_data *data)
 
 /* Give the generator its own raster (see above). Sets pat_timing; 0, or an error after which the
  * caller restores. */
-static int hh983_pat_own_timing(struct hh983_data *data)
+static int hh983_pat_own_timing(struct hh983_data *data, bool kicked)
 {
 	static const struct { u8 msb; u8 en; } f[8] = {   /* programmed block, in raster order */
 		{ 0x21, 0x80 }, { 0x23, 0x80 }, { 0x25, 0x80 }, { 0x27, 0x80 },   /* HTOTAL VTOTAL HACTIVE VRES */
@@ -3784,7 +3792,9 @@ static int hh983_pat_own_timing(struct hh983_data *data)
 	if (data->mode == 0)
 		return 0;                                   /* 984: source timing, as before */
 	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
-	if (vp >= 0 && (vp & 0x01) && hh983_raster_measured(data, &r))
+	/* kicked: what the 988 measures is the 983 generator's raster, not a source's; the 983's
+	 * programmed timing is the same panel timing without the generator's rounding. */
+	if (!kicked && vp >= 0 && (vp & 0x01) && hh983_raster_measured(data, &r))
 		data->pat_timing = "measured";
 	else if (hh983_raster_programmed(data, &r))
 		data->pat_timing = "programmed";
@@ -3834,6 +3844,84 @@ static bool hh983_pat_src_video(struct hh983_data *data)
 	return vp >= 0 && (vp & 0x01);
 }
 
+/* ---- Kick-start through the 983's own generator (988, no source video) -------------------------
+ *
+ * .19 cold case (2026-12-03): after a 988 reset with no source video since, the 988's own-raster
+ * pattern does not reach the panel (the display stays in its own test sequence), whatever is done
+ * on the 988 or to the display-board reset lines. The 988 needs to have received video once since
+ * its reset. The 983's VP0 pattern generator, free-running on the VP0 timing, supplies that: on
+ * .19 its white showed at once with no source, the 988 measured its raster, and the 988's own
+ * pattern kept running after the 983 generator was turned off again with just its two registers
+ * (no 983 reset, no HPD write: on the CS2.0 board a 983 reset wipes the RH850's EDID slot).
+ *
+ * So the first `des` of a pattern with no source video: 983 VP0 PGCTL/PGCFG (page 12, 0x28/0x29)
+ * saved; PGCFG 0x08 (24-bit, VP timing, not inverted, no scrolling); PGCTL = the same pattern
+ * value (free-running, generator on), up to KICK_WAIT_MS for the 988 to measure a raster; the
+ * 988's own raster and generator as usual; then both 983 registers back as found. The two
+ * generators share the pattern encoding, so the user sees the pattern from the first frame. */
+#define SER_VP0_PGCTL     0x28
+#define SER_VP0_PGCFG     0x29
+#define SER_PGCFG_KICK    0x08
+#define KICK_WAIT_MS      300
+#define KICK_STEP_MS      30
+
+static int hh983_ser_vp_write(struct hh983_data *data, u8 off, u8 val)
+{
+	return hh983_deser_ind_write(data->client, data->client->addr, SER_IND_PAGE_VP, off, val);
+}
+
+/* The 983 generator's two registers back as found. 0, or an error (still owed). */
+static int hh983_pat_kick_off(struct hh983_data *data)
+{
+	int ret;
+
+	if (!data->pat_kick_held)
+		return 0;
+	ret = hh983_ser_vp_write(data, SER_VP0_PGCTL, data->pat_kick_ctl);
+	if (ret == 0)
+		ret = hh983_ser_vp_write(data, SER_VP0_PGCFG, data->pat_kick_cfg);
+	if (ret == 0) {
+		data->pat_kick_held = false;
+		dev_info(&data->client->dev, "test pattern: 983 generator back as found (PGCTL 0x%02X PGCFG 0x%02X)\n",
+			 data->pat_kick_ctl, data->pat_kick_cfg);
+	}
+	return ret;
+}
+
+/* Turn the 983 generator on with pattern val and wait for the 988 to measure a raster. 0 (also
+ * when the wait ran out: logged, the sequence goes on) or an error (the caller ends the pattern,
+ * which restores). */
+static int hh983_pat_kick_on(struct hh983_data *data, u8 val)
+{
+	struct device *dev = &data->client->dev;
+	struct hh983_raster m;
+	int ctl, cfg, ret, waited = 0;
+
+	ctl = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_PGCTL);
+	cfg = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_PGCFG);
+	if (ctl < 0 || cfg < 0)
+		return ctl < 0 ? ctl : cfg;
+	data->pat_kick_ctl = ctl;
+	data->pat_kick_cfg = cfg;
+	data->pat_kick_held = true;                     /* from here on a restore is owed */
+	ret = hh983_ser_vp_write(data, SER_VP0_PGCFG, SER_PGCFG_KICK);
+	if (ret == 0)
+		ret = hh983_ser_vp_write(data, SER_VP0_PGCTL, val);
+	if (ret < 0)
+		return ret;
+	while (!hh983_raster_measured(data, &m) && waited < KICK_WAIT_MS) {
+		msleep(KICK_STEP_MS);
+		waited += KICK_STEP_MS;
+	}
+	if (waited >= KICK_WAIT_MS)
+		dev_warn(dev, "test pattern: kick-start, the deserializer measured no raster within %d ms; going on\n",
+			 KICK_WAIT_MS);
+	else
+		dev_info(dev, "test pattern: no source video, kick-started by the 983 generator (PGCTL 0x%02X -> 0x%02X, PGCFG 0x%02X -> 0x%02X); the deserializer measured %d x %d after %d ms\n",
+			 ctl, val, cfg, SER_PGCFG_KICK, m.htotal, m.vtotal, waited);
+	return 0;
+}
+
 /* The 988 soft reset that ends a pattern. It brings incoming video back to the panel, but a 988
  * reset with no video since leaves the display in its own test sequence, and nothing on the 988
  * brings it out (.19, 2026-12-03: DTG watchdog, OLDI re-align, OLDI PLL reset, patgen timing all
@@ -3878,8 +3966,9 @@ static void hh983_pat_owed_reset(struct hh983_data *data)
 static int hh983_pat_write_off(struct hh983_data *data)
 {
 	struct i2c_client *client = data->client;
-	int ret;
+	int ret, kret;
 
+	kret = hh983_pat_kick_off(data);                /* local: whatever the 988 does */
 	ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL,
 				    DES_PATGEN_DEFAULT);
 	if (ret == 0)
@@ -3889,7 +3978,7 @@ static int hh983_pat_write_off(struct hh983_data *data)
 		ret = hh983_pat_restore_timing(data);      /* the DTG's source back before the reset */
 	if (ret == 0)
 		ret = hh983_pat_soft_reset(data);         /* or owed until the source sends */
-	return ret;
+	return ret < 0 ? ret : kret;
 }
 
 /* End the pattern that is on. Caller holds diag_lock. */
@@ -3975,13 +4064,14 @@ static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, c
 	if (data->pat_des && time_before(jiffies, data->pat_until))
 		left = (data->pat_until - jiffies + HZ - 1) / HZ;
 	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
-	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s timing=%s reset_owed=%d\n",
+	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s timing=%s start=%s reset_owed=%d kick_owed=%d\n",
 		      data->pat_des ? data->pat_name : "off",
 		      data->pat_des && data->pat_owner[0] ? data->pat_owner : "-",
 		      left, data->pat_count, data->pat_last_end ? data->pat_last_end : "-",
 		      data->pat_off_pending ? 1 : 0, vp < 0 ? "?" : (vp & 0x01) ? "1" : "0",
 		      data->pat_des && data->pat_timing ? data->pat_timing : "-",
-		      data->pat_reset_owed ? 1 : 0);
+		      data->pat_des && data->pat_start ? data->pat_start : "-",
+		      data->pat_reset_owed ? 1 : 0, data->pat_kick_held ? 1 : 0);
 	mutex_unlock(&data->diag_lock);
 	return n;
 }
@@ -4091,7 +4181,16 @@ static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
 	}
 	/* The first pattern: its own raster, so it does not need the source (switching patterns
 	 * keeps the one already set). */
-	ret = data->pat_des ? 0 : hh983_pat_own_timing(data);
+	if (!data->pat_des) {
+		bool kick = data->mode == 1 && !hh983_pat_src_video(data);
+
+		data->pat_start = kick ? "kick" : "source";
+		ret = kick ? hh983_pat_kick_on(data, val) : 0;
+		if (ret == 0)
+			ret = hh983_pat_own_timing(data, kick);
+	} else {
+		ret = 0;
+	}
 	if (ret == 0)
 		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
 					    DES_PATGEN_DEFAULT);
@@ -4110,6 +4209,13 @@ static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
 	}
 	data->pat_des = val;
 	data->pat_name = name;
+	if (data->pat_kick_held) {
+		/* The 988 runs its own pattern on its own raster now: the 983 generator back. A failed
+		 * write stays owed (poll, off); the pattern stays on meanwhile. */
+		msleep(KICK_STEP_MS);
+		if (hh983_pat_kick_off(data) < 0)
+			dev_warn(&client->dev, "test pattern: the 983 generator did not go back; retried while polling\n");
+	}
 	strscpy(data->pat_owner, owner, sizeof(data->pat_owner));
 	data->pat_count++;
 	data->pat_until = jiffies + hh983_pat_timeout() * HZ;
@@ -4144,6 +4250,8 @@ static void hh983_poll_work_fn(struct work_struct *work)
 	struct hh983_data *data = container_of(work, struct hh983_data, link_work.work);
 
 	mutex_lock(&data->diag_lock);
+	if (data->pat_kick_held)
+		hh983_pat_kick_off(data);            /* a kick-start's restore that failed */
 	hh983_pat_owed_reset(data);             /* before the guards look at the returned video */
 	data->poll_fn(work);
 	data->polls++;
@@ -4336,9 +4444,10 @@ static void hh983_remove(struct i2c_client *client)
 	/* A test pattern still on: off before the driver goes (its timeout would go with it). */
 	if (data) {
 		cancel_delayed_work_sync(&data->pat_work);
-		if (data->initialized && data->pat_des) {
+		if (data->initialized && (data->pat_des || data->pat_kick_held)) {
 			mutex_lock(&data->diag_lock);
 			hh983_pat_end(data, "remove");
+			hh983_pat_kick_off(data);       /* a kick-start's owed restore, pattern or not */
 			mutex_unlock(&data->diag_lock);
 		}
 	}

@@ -169,7 +169,7 @@ brightness calibration's white).
   vgrad-{white,red,green,blue} vcom vcom-alt colorbar`, as `fpdlink-tool.sh`. `ser ...` (the
   983's generator) is refused with `-EOPNOTSUPP` for now: its off path is a digital reset and an
   HPD toggle (a hot-plug at a PC), which the driver may not do where the RH850 owns DP HPD.
-- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off src_video=<0|1|?> timing=<measured|programmed|external|-> reset_owed=<0|1>`.
+- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off src_video=<0|1|?> timing=<measured|programmed|external|-> start=<source|kick|-> reset_owed=<0|1> kick_owed=<0|1>`.
 - **Its own raster (988, from 2026-12-03):** the first `des` of a pattern saves DTG page 20
   0x20..0x30 and 0x32, writes the panel's raster into the programmed block (0x21..0x30, each
   field's override bit kept as found), sets the DTG's timing source to those registers
@@ -186,7 +186,18 @@ brightness calibration's white).
   like the off sequence. **With no source video at off (VP0 not synced) the soft reset is skipped
   and owed** (`reset_owed=1`): a reset then is what puts a source-less display into that test
   sequence. The poll does it on the first iteration that sees VP0 synced (no pattern on, link
-  up), then the usual cooldown. An unload while it is owed drops it. The read shows `timing=measured|programmed|external`
+  up), then the usual cooldown. An unload while it is owed drops it.
+- **Kick-start with no source (988, from 2026-12-03):** the 988 needs to have received video once
+  since its last reset; the 983's own generator supplies it. The first `des` with VP0 not synced
+  saves the 983's VP0 PGCTL/PGCFG (page 12, 0x28/0x29), writes PGCFG 0x08 and PGCTL = the same
+  pattern value (the two generators share the encoding; free-running on the VP0 timing), waits up
+  to 300 ms for the 988 to measure a raster, gives the 988 its own raster (from the 983's
+  programmed timing: the measured one is the 983 generator's) and its generator, then writes the
+  two 983 registers back as found. No 983 reset and no HPD write (on the CS2.0 board a 983 reset
+  wipes the RH850's EDID slot). On .19 by hand: white at once, and the 988's colour bars stayed
+  for 60 s after the 983 generator went off. The read shows `start=kick` (or `source`); a 983
+  restore that fails is `kick_owed=1`, retried each poll, at off and at unload, and the guards stay
+  suspended meanwhile. The read shows `timing=measured|programmed|external`
   (`external`: no valid raster, or a 984: the generator follows the source as before). Note the
   two blocks order the sync widths differently: measured 0x4C/0x4E = H then V, programmed
   0x2D/0x2F = V then H.
