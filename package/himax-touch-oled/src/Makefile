@@ -21,6 +21,7 @@ ccflags-y += -D__HIMAX_HX8530_MOD__
 # Core driver objects
 himax_oled-objs := himax_common.o
 himax_oled-objs += himax_platform.o
+himax_oled-objs += himax_latency.o
 himax_oled-objs += himax_ic_incell_core.o
 
 # IC-specific driver (single chip)

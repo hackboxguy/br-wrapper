@@ -24,6 +24,7 @@ ccflags-y += -D__HIMAX_HX83193_MOD__
 # Core driver objects (always included)
 himax_mmi-objs := himax_common.o
 himax_mmi-objs += himax_platform.o
+himax_mmi-objs += himax_latency.o
 
 # In-cell core (required for TDDI chips)
 himax_mmi-objs += himax_ic_incell_core.o
