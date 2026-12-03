@@ -761,6 +761,11 @@ struct hh983_data {
 	int pat_cooldown;            /* polls after an off before the guards resume */
 	bool pat_missed_video;       /* mode 1: a video event came while suspended: one recovery afterwards */
 	struct delayed_work pat_work;/* the timeout */
+	/* The deserializer's own raster for the pattern (988 only, see hh983_pat_own_timing) */
+	bool pat_dtg_held;           /* P20 0x20..0x30 / 0x32 saved and reprogrammed: restore owed */
+	u8 pat_dtg_saved[17];        /* P20 0x20..0x30 as found (DTG_CTL, then the programmed block) */
+	u8 pat_dtg_reset;            /* P20 0x32 as found */
+	const char *pat_timing;      /* "measured", "programmed" (983 VP0) or "external" (source timing) */
 };
 
 /* diag/pattern (see there): while a deserializer test pattern is on, while its off sequence is
@@ -3656,6 +3661,167 @@ static unsigned int hh983_pat_timeout(void)
 	return clamp_val(pattern_timeout_s, 10, 3600);
 }
 
+/* ---- The pattern's own raster (988): it no longer needs the source's video ----------------
+ *
+ * The page-20 generator takes its timing from the DTG, and DTG_CTL (P20 0x20) bits 1:0 = 11 -- the
+ * chip's default and what the init scripts write (0x57 on the NQ1) -- means "measured from the
+ * incoming video". With the source off there is nothing to measure: on .19 (2026-12-02) the white
+ * became a band across the top (measured H total 5599) or nothing (0 x 0). With bits 1:0 = 00 the
+ * DTG uses the programmed block 0x21..0x30 (whatever its per-field override bits say), and the
+ * OLDI pixel clock comes from the 988's own PLL on its 27 MHz crystal, so the pattern runs with
+ * the DP cable pulled (.19, 2026-12-03: full white and colour bars, 450.7 cd/m2 at 30 %).
+ *
+ * On the first `des` of a pattern: save 0x20..0x30 and 0x32, choose the raster, hold the DTG in
+ * reset (0x32 bit 1), write all eight fields (each MSB keeps its override bit as found), set the
+ * source select to 00, release. Off puts the 17 bytes and 0x32 back before the soft reset; a
+ * restore that fails is owed like the off sequence (pat_off_pending).
+ *
+ * The raster, by name (the measured block orders the two sync widths H then V, the programmed
+ * block V then H):
+ *   - measured (P20 0x40..0x4F), when the 983's VP0 is synced to the source and the numbers hold
+ *     together: what the panel runs now;
+ *   - else the 983's VP0 programmed timing (VP page 0x10..0x1F, local reads, no back channel):
+ *     the init script's panel timing, the raster the 988 measures when the source runs (.19:
+ *     2070 x 761, HSTART 100, VSTART 20, against 2069 x 761 measured);
+ *   - else "external": the generator follows the source as before.
+ * 988 only (modes 1 and 2); a 984 keeps the source timing (not tried).
+ * Cost at `on`: about 35 indirect accesses over the back channel, once; at off: 20. */
+struct hh983_raster {
+	int htotal, vtotal, hactive, vres, hstart, vstart, hsync, vsync;
+};
+
+#define DES_DTG_CTL        0x20
+#define DES_DTG_BLOCK_LEN  17     /* 0x20..0x30 */
+#define DES_DTG_RESET_CTL  0x32
+#define DES_DTG_HOLD       0x02   /* 0x32 bit 1: DTG held in reset */
+
+static bool hh983_raster_ok(const struct hh983_raster *r)
+{
+	return r->hactive > 0 && r->htotal > r->hactive && r->htotal < 0x8000 &&
+	       r->vres > 0 && r->vtotal > r->vres && r->vtotal < 0x8000 &&
+	       r->hsync > 0 && r->hstart >= r->hsync && r->hstart <= r->htotal - r->hactive &&
+	       r->vsync > 0 && r->vstart >= r->vsync && r->vstart <= r->vtotal - r->vres;
+}
+
+/* The 988's measured block, by name; false when unreadable, torn or not a raster. */
+static bool hh983_raster_measured(struct hh983_data *data, struct hh983_raster *r)
+{
+	static const u8 hi[8] = { 0x40, 0x42, 0x44, 0x46, 0x48, 0x4A, 0x4C, 0x4E };
+	int v[8], i;
+	bool torn;
+
+	for (i = 0; i < 8; i++) {
+		v[i] = hh983_read_meas15(data, hi[i], hi[i] + 1, &torn);
+		if (v[i] < 0 || torn)
+			return false;
+	}
+	/* 0x4C/0x4D is the H sync width, 0x4E/0x4F the V sync width (.19 read 50 then 2) */
+	*r = (struct hh983_raster){ .htotal = v[0], .vtotal = v[1], .hactive = v[2], .vres = v[3],
+				    .hstart = v[4], .vstart = v[5], .hsync = v[6], .vsync = v[7] };
+	return hh983_raster_ok(r);
+}
+
+/* The 983's VP0 programmed timing (local): H active, bp, sync, total; V active, bp, sync, fp. */
+static bool hh983_raster_programmed(struct hh983_data *data, struct hh983_raster *r)
+{
+	int v[8], i, lo, hi;
+
+	for (i = 0; i < 8; i++) {
+		lo = hh983_ind_read(data->client, SER_IND_PAGE_VP, 0x10 + 2 * i);
+		hi = hh983_ind_read(data->client, SER_IND_PAGE_VP, 0x10 + 2 * i + 1);
+		if (lo < 0 || hi < 0)
+			return false;
+		v[i] = (hi << 8) | lo;
+	}
+	*r = (struct hh983_raster){ .hactive = v[0], .hstart = v[2] + v[1], .hsync = v[2], .htotal = v[3],
+				    .vres = v[4], .vstart = v[6] + v[5], .vsync = v[6],
+				    .vtotal = v[4] + v[5] + v[6] + v[7] };
+	return hh983_raster_ok(r);
+}
+
+static int hh983_dtg_write(struct hh983_data *data, u8 off, u8 val)
+{
+	return hh983_deser_ind_write(data->client, data->deser_addr, DES_PATGEN_PAGE, off, val);
+}
+
+/* Put P20 0x20..0x30 and 0x32 back as found. 0 or the first error (the restore stays owed). */
+static int hh983_pat_restore_timing(struct hh983_data *data)
+{
+	int i, ret;
+
+	if (!data->pat_dtg_held)
+		return 0;
+	ret = hh983_dtg_write(data, DES_DTG_RESET_CTL, data->pat_dtg_reset | DES_DTG_HOLD);
+	for (i = 0; i < DES_DTG_BLOCK_LEN && ret == 0; i++)
+		ret = hh983_dtg_write(data, DES_DTG_CTL + i, data->pat_dtg_saved[i]);
+	if (ret == 0)
+		ret = hh983_dtg_write(data, DES_DTG_RESET_CTL, data->pat_dtg_reset);
+	if (ret == 0) {
+		data->pat_dtg_held = false;
+		dev_info(&data->client->dev, "test pattern: DTG timing source restored (0x%02X)\n",
+			 data->pat_dtg_saved[0]);
+	}
+	return ret;
+}
+
+/* Give the generator its own raster (see above). Sets pat_timing; 0, or an error after which the
+ * caller restores. */
+static int hh983_pat_own_timing(struct hh983_data *data)
+{
+	static const struct { u8 msb; u8 en; } f[8] = {   /* programmed block, in raster order */
+		{ 0x21, 0x80 }, { 0x23, 0x80 }, { 0x25, 0x80 }, { 0x27, 0x80 },   /* HTOTAL VTOTAL HACTIVE VRES */
+		{ 0x29, 0x80 }, { 0x2B, 0x80 }, { 0x2F, 0x40 }, { 0x2D, 0x40 },   /* HSTART VSTART HSYNC VSYNC */
+	};
+	struct device *dev = &data->client->dev;
+	struct hh983_raster r;
+	int vp, i, v, val[8], ret = 0;
+
+	data->pat_timing = "external";
+	if (data->mode == 0)
+		return 0;                                   /* 984: source timing, as before */
+	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
+	if (vp >= 0 && (vp & 0x01) && hh983_raster_measured(data, &r))
+		data->pat_timing = "measured";
+	else if (hh983_raster_programmed(data, &r))
+		data->pat_timing = "programmed";
+	else {
+		dev_warn(dev, "test pattern: no valid raster (measured or 983 VP0): it follows the source's timing\n");
+		return 0;
+	}
+	for (i = 0; i < DES_DTG_BLOCK_LEN; i++) {
+		v = hh983_deser_ind_read(data->client, data->deser_addr, DES_PATGEN_PAGE, DES_DTG_CTL + i);
+		if (v < 0)
+			return v;
+		data->pat_dtg_saved[i] = v;
+	}
+	v = hh983_deser_ind_read(data->client, data->deser_addr, DES_PATGEN_PAGE, DES_DTG_RESET_CTL);
+	if (v < 0)
+		return v;
+	data->pat_dtg_reset = v;
+	data->pat_dtg_held = true;                         /* from here on a restore is owed */
+
+	val[0] = r.htotal; val[1] = r.vtotal; val[2] = r.hactive; val[3] = r.vres;
+	val[4] = r.hstart; val[5] = r.vstart; val[6] = r.hsync; val[7] = r.vsync;
+	ret = hh983_dtg_write(data, DES_DTG_RESET_CTL, data->pat_dtg_reset | DES_DTG_HOLD);
+	for (i = 0; i < 8 && ret == 0; i++) {
+		const u8 keep = data->pat_dtg_saved[f[i].msb - DES_DTG_CTL] & f[i].en;
+		const u8 mask = f[i].en - 1;                   /* the value bits below the enable bit */
+
+		ret = hh983_dtg_write(data, f[i].msb, keep | ((val[i] >> 8) & mask));
+		if (ret == 0)
+			ret = hh983_dtg_write(data, f[i].msb + 1, val[i] & 0xFF);
+	}
+	if (ret == 0)
+		ret = hh983_dtg_write(data, DES_DTG_CTL, data->pat_dtg_saved[0] & 0xFC);   /* source select 00 */
+	if (ret == 0)
+		ret = hh983_dtg_write(data, DES_DTG_RESET_CTL, data->pat_dtg_reset);
+	if (ret == 0)
+		dev_info(dev, "test pattern: own raster from the %s timing, %d x %d (active %d x %d, start %d/%d, sync %d/%d); DTG_CTL 0x%02X -> 0x%02X\n",
+			 data->pat_timing, r.htotal, r.vtotal, r.hactive, r.vres, r.hstart, r.vstart,
+			 r.hsync, r.vsync, data->pat_dtg_saved[0], data->pat_dtg_saved[0] & 0xFC);
+	return ret;
+}
+
 static int hh983_pat_write_off(struct hh983_data *data)
 {
 	struct i2c_client *client = data->client;
@@ -3666,6 +3832,8 @@ static int hh983_pat_write_off(struct hh983_data *data)
 	if (ret == 0)
 		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
 					    DES_PATGEN_DEFAULT);
+	if (ret == 0)
+		ret = hh983_pat_restore_timing(data);      /* the DTG's source back before the reset */
 	if (ret == 0)
 		ret = hh983_write_deser_reg(client, data->deser_addr, DES984_RESET_CTL,
 					    DES984_DIGITAL_RESET);
@@ -3757,11 +3925,12 @@ static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, c
 	if (data->pat_des && time_before(jiffies, data->pat_until))
 		left = (data->pat_until - jiffies + HZ - 1) / HZ;
 	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
-	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s\n",
+	n = scnprintf(buf, PAGE_SIZE, "des=%s owner=%s left_s=%lu count=%u last_end=%s off_pending=%d ser=off src_video=%s timing=%s\n",
 		      data->pat_des ? data->pat_name : "off",
 		      data->pat_des && data->pat_owner[0] ? data->pat_owner : "-",
 		      left, data->pat_count, data->pat_last_end ? data->pat_last_end : "-",
-		      data->pat_off_pending ? 1 : 0, vp < 0 ? "?" : (vp & 0x01) ? "1" : "0");
+		      data->pat_off_pending ? 1 : 0, vp < 0 ? "?" : (vp & 0x01) ? "1" : "0",
+		      data->pat_des && data->pat_timing ? data->pat_timing : "-");
 	mutex_unlock(&data->diag_lock);
 	return n;
 }
@@ -3869,8 +4038,12 @@ static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
 		ret = -ENODEV;
 		goto out;
 	}
-	ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
-				    DES_PATGEN_DEFAULT);
+	/* The first pattern: its own raster, so it does not need the source (switching patterns
+	 * keeps the one already set). */
+	ret = data->pat_des ? 0 : hh983_pat_own_timing(data);
+	if (ret == 0)
+		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CFG,
+					    DES_PATGEN_DEFAULT);
 	if (ret == 0)
 		ret = hh983_deser_ind_write(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL, val);
 	rb = ret == 0 ? hh983_deser_ind_read(client, data->deser_addr, DES_PATGEN_PAGE, DES_PATGEN_CTL) : ret;

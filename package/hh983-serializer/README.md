@@ -169,7 +169,20 @@ brightness calibration's white).
   vgrad-{white,red,green,blue} vcom vcom-alt colorbar`, as `fpdlink-tool.sh`. `ser ...` (the
   983's generator) is refused with `-EOPNOTSUPP` for now: its off path is a digital reset and an
   HPD toggle (a hot-plug at a PC), which the driver may not do where the RH850 owns DP HPD.
-- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off src_video=<0|1|?>`.
+- Read: `des=<name|off> owner=<tag|-> left_s=<n> count=<n> last_end=<off|timeout|link_lost|remove|error|-> off_pending=<0|1> ser=off src_video=<0|1|?> timing=<measured|programmed|external|->`.
+- **Its own raster (988, from 2026-12-03):** the first `des` of a pattern saves DTG page 20
+  0x20..0x30 and 0x32, writes the panel's raster into the programmed block (0x21..0x30, each
+  field's override bit kept as found), sets the DTG's timing source to those registers
+  (0x20 bits 1:0 = 00; the init scripts leave 11, "measured from the input") and releases the DTG
+  (0x32 bit 1 held meanwhile). The raster is the 988's measured timing, copied by name, when the
+  source runs and the numbers hold together, else the 983's VP0 programmed timing (local reads:
+  the init script's panel timing). The OLDI pixel clock is the 988's own PLL on its 27 MHz
+  crystal, so **the pattern then runs with no source at all** (.19, 2026-12-03: white and colour
+  bars with the DP cable pulled). Off writes the 17 bytes and 0x32 back before the soft reset; a
+  restore that fails is owed like the off sequence. The read shows `timing=measured|programmed|external`
+  (`external`: no valid raster, or a 984: the generator follows the source as before). Note the
+  two blocks order the sync widths differently: measured 0x4C/0x4E = H then V, programmed
+  0x2D/0x2F = V then H.
 - **`src_video`**: the 983's VP0 is synced to incoming DP video (VP page 0x30 bit 0, one local
   indirect read per read of the file; `?` when it fails). **The deserializer's white is not
   independent of the source:** on .196 (2026-12-02) the panel went dark (0.55 cd/m²) with
