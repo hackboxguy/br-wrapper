@@ -3895,7 +3895,7 @@ static int hh983_pat_kick_on(struct hh983_data *data, u8 val)
 {
 	struct device *dev = &data->client->dev;
 	struct hh983_raster m;
-	int ctl, cfg, ret, waited = 0;
+	int ctl, cfg, ret, vp, waited = 0;
 
 	ctl = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_PGCTL);
 	cfg = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_PGCFG);
@@ -3913,12 +3913,14 @@ static int hh983_pat_kick_on(struct hh983_data *data, u8 val)
 		msleep(KICK_STEP_MS);
 		waited += KICK_STEP_MS;
 	}
+	/* Does the free-running generator set VP0's sync bit? (src_video would read 1 meanwhile) */
+	vp = hh983_ind_read(data->client, SER_IND_PAGE_VP, SER_VP0_STS);
 	if (waited >= KICK_WAIT_MS)
-		dev_warn(dev, "test pattern: kick-start, the deserializer measured no raster within %d ms; going on\n",
-			 KICK_WAIT_MS);
+		dev_warn(dev, "test pattern: kick-start, the deserializer measured no raster within %d ms (VP0_STS 0x%02X); going on\n",
+			 KICK_WAIT_MS, vp < 0 ? 0xFF : vp);
 	else
-		dev_info(dev, "test pattern: no source video, kick-started by the 983 generator (PGCTL 0x%02X -> 0x%02X, PGCFG 0x%02X -> 0x%02X); the deserializer measured %d x %d after %d ms\n",
-			 ctl, val, cfg, SER_PGCFG_KICK, m.htotal, m.vtotal, waited);
+		dev_info(dev, "test pattern: no source video, kick-started by the 983 generator (PGCTL 0x%02X -> 0x%02X, PGCFG 0x%02X -> 0x%02X); the deserializer measured %d x %d after %d ms; VP0_STS 0x%02X\n",
+			 ctl, val, cfg, SER_PGCFG_KICK, m.htotal, m.vtotal, waited, vp < 0 ? 0xFF : vp);
 	return 0;
 }
 
