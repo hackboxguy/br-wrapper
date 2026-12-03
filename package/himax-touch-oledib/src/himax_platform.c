@@ -15,6 +15,7 @@
 
 #include "himax_platform.h"
 #include "himax_common.h"
+#include "himax_latency.h"
 
 /*------------------------- define block -------------------------------------*/
 /*------------------------- define block -------------------------------------*/
@@ -967,12 +968,12 @@ static int himax_int_register_trigger(void)
 
 	if (ic_data->HX_INT_IS_EDGE) {
 		I("%s edge trigger falling\n", __func__);
-		ret = request_threaded_irq(client->irq, NULL, himax_ts_thread,
+		ret = request_threaded_irq(client->irq, himax_lat_hardirq, himax_ts_thread,
 					   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					   client->name, ts);
 	} else {
 		I("%s level trigger low\n", __func__);
-		ret = request_threaded_irq(client->irq, NULL, himax_ts_thread,
+		ret = request_threaded_irq(client->irq, himax_lat_hardirq, himax_ts_thread,
 					   IRQF_TRIGGER_LOW | IRQF_ONESHOT,
 					   client->name, ts);
 	}
@@ -1349,6 +1350,7 @@ int __init himax_common_init(void)
 		I("Himax driver loading...\n");
 		g_mmi_refcnt = 1U;
 	}
+	himax_lat_init();
 	i2c_add_driver(&himax_common_driver);
 
 	return 0;
@@ -1357,6 +1359,7 @@ int __init himax_common_init(void)
 void __exit himax_common_exit(void)
 {
 	i2c_del_driver(&himax_common_driver);
+	himax_lat_exit();
 }
 
 module_init(himax_common_init);

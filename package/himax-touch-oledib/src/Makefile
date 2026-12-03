@@ -18,6 +18,7 @@ ccflags-y += -D__HIMAX_HX8530_MOD__
 
 himax_oledib-objs := himax_common.o
 himax_oledib-objs += himax_platform.o
+himax_oledib-objs += himax_latency.o
 himax_oledib-objs += himax_ic_core.o
 himax_oledib-objs += himax_ic_HX8530.o
 himax_oledib-objs += himax_debug.o

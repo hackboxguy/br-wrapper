@@ -16,6 +16,7 @@
 /*#include "himax_common.h"*/
 /*#include "himax_ic_core.h"*/
 #include "himax_self_test.h"
+#include "himax_latency.h"
 
 /*------------------------- define block -------------------------------------*/
 /*------------------------- define block -------------------------------------*/
@@ -2714,11 +2715,13 @@ static void himax_report_points(struct himax_ts_data *ts)
 		I("%s: start!\n", __func__);
 	}
 
+	himax_lat_report_begin(ts->input_dev, ts->hx_point_num);
 	if (ts->hx_point_num != 0U) {
 		himax_finger_report(ts);
 	} else {
 		himax_finger_leave(ts);
 	}
+	himax_lat_report_end();
 
 	if (g_ts_dbg != 0) {
 		I("%s: end!\n", __func__);
@@ -2757,6 +2760,7 @@ static void himax_ts_operation(struct himax_ts_data *ts, int ts_path,
 	(void)memset(ts->xfer_buff, 0x00, 128U * sizeof(uint8_t));
 
 	himax_touch_get(ts, ts->xfer_buff, ts_path, ts_status);
+	himax_lat_read_done();
 	if (*ts_status == HX_TS_GET_DATA_FAIL) {
 		/* do nothing */
 	} else {
@@ -2930,6 +2934,7 @@ void himax_ts_work(struct himax_ts_data *ts)
 		debug_data->fp_ts_dbg_func(ts, HX_FINGER_ON);
 	}
 
+	himax_lat_thread_start();
 	ts_path = himax_ts_work_status(ts);
 
 	switch (ts_path) {
