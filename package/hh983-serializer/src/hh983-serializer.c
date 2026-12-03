@@ -708,6 +708,7 @@ struct hh983_data {
 	bool dp_events;         /* mode 1: watch SINK_0_INT_CAUSE (CS1.0 only, see dp_events) */
 	int dp_nolock;          /* not CS1.0: consecutive polls without DP video */
 	int dp_kicks;           /* not CS1.0: kicks since video was last seen */
+	bool dp_kick_held_off;  /* this episode's kicks were skipped (RH850 owns HPD): dp_kicks is a marker */
 	/* Mode 0 DP video guard */
 	bool guard_video_up;    /* last known 983 VP0 sync state */
 	int guard_up_count;     /* consecutive synced polls while down */
@@ -2551,11 +2552,15 @@ static bool hh983_dp_kick(struct hh983_data *data)
 		return false;
 
 	if (vp_sts & 0x01) {
-		if (data->dp_kicks)
+		if (data->dp_kick_held_off)
+			dev_info(&client->dev, "DP video up (VP_STS=0x%02X), no kick made (the RH850 owns DP HPD)\n",
+				 vp_sts);
+		else if (data->dp_kicks)
 			dev_info(&client->dev, "DP video up (VP_STS=0x%02X) after %d kick(s)\n",
 				 vp_sts, data->dp_kicks);
 		data->dp_nolock = 0;
 		data->dp_kicks = 0;
+		data->dp_kick_held_off = false;
 		return false;
 	}
 
@@ -2566,6 +2571,7 @@ static bool hh983_dp_kick(struct hh983_data *data)
 		/* Count it as spent so this episode asks once, re-armed by video. */
 		data->dp_nolock = 0;
 		data->dp_kicks = dp_kick_max;
+		data->dp_kick_held_off = true;
 		dp_kick_skipped++;
 		dev_notice(&client->dev,
 			   "No DP video for %d polls (VP_STS=0x%02X), but the RH850 owns DP HPD (EDID slot profile): no kick\n",
