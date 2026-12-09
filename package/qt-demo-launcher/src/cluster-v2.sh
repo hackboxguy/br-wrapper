@@ -174,6 +174,12 @@ if [ "$DMS_ENABLED" = 1 ] && [ -w "${VIEW_STATE%/*}" ] \
         esac
     fi
 fi
+# A notice for the camera box while someone restarts the DMS video on purpose (the Stream
+# Deck's DMS UDC key writes it); only a cluster that has the option
+if [ "$DMS_ENABLED" = 1 ] && [ -w "$DATA_DIR" ] \
+        && grep -qa -- "dms-notice-file" "$HOME_DIR/$BIN_REL"; then
+    ARGS="$ARGS --dms-notice-file=$DATA_DIR/dms-notice"
+fi
 
 # The on/off switches' last choices, likewise (not part of the DMS)
 remember() { # <option> <what, for the log>: <option>.state <-> --<option>=
