@@ -41,6 +41,7 @@ QString FpgaController::displayName() const
     if (m_display == "12.3") return QString::fromUtf8("12.3″");
     if (m_display == "14.6-ej") return QString::fromUtf8("14.6″ EJ scan-mode");
     if (m_display == "14.6-direct") return QString::fromUtf8("14.6″ direct-drive");
+    if (m_display == "15.6-0od") return QString::fromUtf8("15.6″ 2.5K 0OD");
     return m_display;
 }
 
