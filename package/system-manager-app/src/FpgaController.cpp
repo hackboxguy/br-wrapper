@@ -42,6 +42,7 @@ QString FpgaController::displayName() const
     if (m_display == "14.6-ej") return QString::fromUtf8("14.6″ EJ scan-mode");
     if (m_display == "14.6-direct") return QString::fromUtf8("14.6″ direct-drive");
     if (m_display == "15.6-0od") return QString::fromUtf8("15.6″ 2.5K 0OD");
+    if (m_display == "12.3-nq1v11") return QString::fromUtf8("12.3″ NQ1 v1.1");
     return m_display;
 }
 
@@ -318,11 +319,16 @@ void FpgaController::finishUpdate(int code)
         // Written and verified; it runs after the FPGA restarts. Until then the
         // launcher shows it, as it does for a board firmware update.
         writeNotice("FPGA restart required");
-        setOutcome("success", "FPGA image written",
-                   "The new image runs once the display FPGA restarts. Activate it now: the display goes dark "
-                   "for a few seconds, then the system restarts.", false);
+        if (powerCycleOnly())
+            setOutcome("success", "FPGA image written",
+                       "The new image starts at the next power-on: switch the whole system off and on to finish.",
+                       false);
+        else
+            setOutcome("success", "FPGA image written",
+                       "The new image runs once the display FPGA restarts. Activate it now: the display goes dark "
+                       "for a few seconds, then the system restarts.", false);
         setState("written");
-        if (m_options.autoActivate && !m_autoActivateDone) {
+        if (m_options.autoActivate && !m_autoActivateDone && !powerCycleOnly()) {
             m_autoActivateDone = true;
             QTimer::singleShot(5000, this, [this]() { activate(); });
         }
@@ -386,6 +392,15 @@ void FpgaController::finishActivate(int code)
     }
     holdForUpdate(false);
     if (m_log.isOpen()) m_log.close();
+    if (code == 4) {
+        // status=power-cycle-needed: no activation path on this display, nothing was touched.
+        // Not a failure: the image is written and starts at power-on. No restart here.
+        setOutcome("info", "Update written: switch the whole system off and on to finish",
+                   "This display cannot restart its FPGA by itself. The new image is in the display and "
+                   "starts at the next power-on.", false, true);
+        setState("written");   // its panel offers no Activate on such a display
+        return;
+    }
     setOutcome("warning", "The display did not restart into the new image",
                "Switch the whole system off and on to finish: the new image is in the display and starts at "
                "power-on.", false, true);

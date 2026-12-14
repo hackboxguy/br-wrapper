@@ -70,4 +70,7 @@ FAKE_FPGA_ABSENT= FAKE_FPGA_CHECK=blocked shot fpga-blocked ready --section fpga
 FAKE_FPGA_ABSENT= FAKE_FPGA_STEP=1 shot fpga-updating ready --section fpga --auto-fpga-update --screenshot-delay 12000
 FAKE_FPGA_ABSENT= FAKE_FPGA_STEP=0.1 shot fpga-written ready --section fpga --auto-fpga-update --screenshot-delay 9000
 FAKE_FPGA_ABSENT= FAKE_FPGA_STEP=0.1 FAKE_FPGA_END=6 shot fpga-no-answer ready --section fpga --auto-fpga-update --screenshot-delay 8000
+# 12.3" NQ1 v1.1: no activation path (offer + written: power cycle only, no Activate)
+FAKE_FPGA_ABSENT= FAKE_FPGA_DISPLAY=12.3-nq1v11 FAKE_FPGA_CHECK=outdated shot fpga-nq1v11-offer ready --section fpga
+FAKE_FPGA_ABSENT= FAKE_FPGA_DISPLAY=12.3-nq1v11 FAKE_FPGA_STEP=0.1 shot fpga-nq1v11-written ready --section fpga --auto-fpga-update --screenshot-delay 9000
 ls -1 "$out"

@@ -26,10 +26,16 @@
  *                                           the new image boots and is verified; the
  *                                           app then restarts the system
  *
+ * Displays without an activation path (12.3" NQ1 v1.1, display=12.3-nq1v11:
+ * no IOC switches the FPGA rails) start a written image only at the next
+ * power-on: powerCycleOnly is true, the section offers no Activate, and
+ * --activate there exits 4 (status=power-cycle-needed, nothing touched).
+ *
  * Exit codes (the procedure's table): 0 ok, 1 blocked / failed (reason=),
  * 2 did not finish, nothing erased - rerun; 3 did not finish after the slot
  * header was erased - rerun now; 6 the FPGA stopped answering - power cycle,
- * then rerun (it resumes); 10 --check: an update is available.
+ * then rerun (it resumes); 10 --check: an update is available; 4 --activate:
+ * power-cycle-needed (no activation path; the image starts at power-on).
  */
 class FpgaController : public QObject
 {
@@ -37,6 +43,8 @@ class FpgaController : public QObject
     Q_PROPERTY(bool present READ present NOTIFY presentChanged)
     Q_PROPERTY(QString display READ display NOTIFY presentChanged)
     Q_PROPERTY(QString displayName READ displayName NOTIFY presentChanged)
+    // no activation path: the written image starts at the next power-on
+    Q_PROPERTY(bool powerCycleOnly READ powerCycleOnly NOTIFY presentChanged)
     // probing | absent | checking | ready | updating | written | activating
     // | rebooting | failed
     Q_PROPERTY(QString state READ state NOTIFY stateChanged)
@@ -78,6 +86,7 @@ public:
     bool present() const { return m_present; }
     QString display() const { return m_display; }
     QString displayName() const;
+    bool powerCycleOnly() const { return m_display == "12.3-nq1v11"; }
     QString state() const { return m_state; }
     QString status() const { return m_status; }
     QString reason() const { return m_reason; }

@@ -519,7 +519,7 @@ Window {
                            : fpgaUpdate.state === "updating" ? "Updating"
                            : fpgaUpdate.state === "activating" ? "Restarting FPGA"
                            : fpgaUpdate.state === "rebooting" ? "Restarting"
-                           : fpgaUpdate.state === "written" ? "Restart required"
+                           : fpgaUpdate.state === "written" ? (fpgaUpdate.powerCycleOnly ? "Power cycle required" : "Restart required")
                            : fpgaUpdate.state === "failed" ? "Needs attention"
                            : fpgaUpdate.status === "current" ? "Up to date"
                            : fpgaUpdate.status === "outdated" ? "Update available"
@@ -591,7 +591,9 @@ Window {
                                               : fpgaUpdate.runningSlot === "GOLDEN" ? "factory image (fallback)"
                                               : "slot unknown")
                               : fpgaSection.checkingNow ? "Reading the display FPGA…" : "Not read"
-                    note: fpgaSection.st === "written" ? "The new image is in the update slot; it runs after activation"
+                    note: fpgaSection.st === "written" ? (fpgaUpdate.powerCycleOnly
+                                                          ? "The new image is in the update slot; it runs after a power cycle"
+                                                          : "The new image is in the update slot; it runs after activation")
                           : fpgaSection.status === "current" ? "Runs the image this system ships"
                           : fpgaSection.status === "outdated" ? "This system ships a different image"
                           : fpgaSection.status === "no-answer" ? "The FPGA does not answer"
@@ -600,7 +602,7 @@ Window {
                               : fpgaSection.status === "current" ? t.ok
                               : fpgaSection.status === "outdated" ? t.warn : t.bad
                     pillLabel: fpgaSection.checkingNow ? "Checking"
-                               : fpgaSection.st === "written" ? "Restart required"
+                               : fpgaSection.st === "written" ? (fpgaUpdate.powerCycleOnly ? "Power cycle required" : "Restart required")
                                : fpgaSection.status === "current" ? "Up to date"
                                : fpgaSection.status === "outdated" ? "Update available"
                                : fpgaSection.status === "blocked" ? "Blocked"
@@ -701,7 +703,9 @@ Window {
                             spacing: 8 * s
                             Bullet { label: "Takes up to about 15 minutes. Keep the system switched on." }
                             Bullet { label: "The display may go dark briefly if its link has to be recovered." }
-                            Bullet { label: "Then activate it: the display restarts and the system reboots." }
+                            Bullet { label: fpgaUpdate.powerCycleOnly
+                                         ? "Then switch the system off and on: the new image starts at power-on."
+                                         : "Then activate it: the display restarts and the system reboots." }
                         }
                     }
                     Column {
@@ -768,7 +772,8 @@ Window {
                         Pill { visible: !fpgaUpdate.dryRun; label: "Do not switch the system off"; tint: t.warn }
                     }
 
-                    // Written: activate now (restarts the system) or later
+                    // Written: activate now (restarts the system) or later; on a display without an
+                    // activation path (powerCycleOnly) only the power cycle
                     Column {
                         visible: fpgaSection.st === "written"
                         width: parent.width
@@ -795,8 +800,11 @@ Window {
                                 id: writtenText
                                 anchors.fill: parent; anchors.margins: 14 * s
                                 wrapMode: Text.WordWrap
-                                text: "Activating restarts the display FPGA (the display goes dark for a few seconds) "
-                                      + "and then the whole system. If the display stays dark, switch the system off and on."
+                                text: fpgaUpdate.powerCycleOnly
+                                      ? "This display starts the new image at power-on: switch the whole system off, "
+                                        + "wait 5 seconds, switch it on."
+                                      : "Activating restarts the display FPGA (the display goes dark for a few seconds) "
+                                        + "and then the whole system. If the display stays dark, switch the system off and on."
                                 color: t.warn
                                 font.family: t.font; font.pixelSize: 19 * s; font.weight: Font.DemiBold
                             }
@@ -808,6 +816,7 @@ Window {
                         width: parent.width
                         spacing: 16 * s
                         HoldButton {
+                            visible: !fpgaUpdate.powerCycleOnly
                             width: parent.width
                             tint: t.warn
                             label: "Hold to activate and restart"
@@ -816,7 +825,8 @@ Window {
                         ActionButton {
                             width: parent.width
                             height: 72 * s
-                            label: "Later"
+                            primary: fpgaUpdate.powerCycleOnly
+                            label: fpgaUpdate.powerCycleOnly ? "Back to home" : "Later"
                             onClicked: updater.quitApp()
                         }
                     }

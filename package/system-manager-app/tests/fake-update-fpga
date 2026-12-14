@@ -2,14 +2,16 @@
 # fake-update-fpga - stands in for space6-architecture's update-fpga.sh on a PC
 # (System Manager --fpga-tool <this>). Never touches I2C.
 #   FAKE_FPGA_ABSENT=1           --probe says there is no FPGA with the update interface
-#   FAKE_FPGA_DISPLAY=<d>        12.3 | 14.6-ej | 14.6-direct   (default 14.6-ej)
+#   FAKE_FPGA_DISPLAY=<d>        12.3 | 14.6-ej | 14.6-direct | 15.6-0od | 12.3-nq1v11   (default 14.6-ej;
+#                                12.3-nq1v11 has no activation path: --activate exits 4 as the real script)
 #   FAKE_FPGA_CHECK=<s>          current | outdated | blocked | no-answer   (default outdated)
 #   FAKE_FPGA_STEP=<s>           seconds per progress step (default 0.3)
 #   FAKE_FPGA_END=<n>            exit code of the update (default 0; 2, 3, 6, 1 as in the real table)
 #   FAKE_FPGA_ACTIVATE=<n>       exit code of --activate (default 0)
 set -u
 disp=${FAKE_FPGA_DISPLAY:-14.6-ej}
-case "$disp" in 12.3) img=12-3-inch-new_ota.bin ;; 14.6-direct) img=14-6-fhd-new_ota.bin ;; *) img=14-6-fhd-ej-new_ota.bin ;; esac
+case "$disp" in 12.3) img=12-3-inch-new_ota.bin ;; 14.6-direct) img=14-6-fhd-new_ota.bin ;;
+    15.6-0od) img=15-6-0OD-new_ota.bin ;; 12.3-nq1v11) img=12-3-nq1v11-new_ota.bin ;; *) img=14-6-fhd-ej-new_ota.bin ;; esac
 run="09280050/26500201/OTA"
 result() { echo "RESULT board=fpga display=$disp running=$run image=$img status=$1${2:+ reason=$2}"; }
 step=${FAKE_FPGA_STEP:-0.3}
@@ -27,6 +29,10 @@ case "${1:-}" in
             *)         result blocked "display IOC firmware 0107 < v01.09 (Release 1.6)"; exit 1 ;;
         esac ;;
     --activate)
+        if [ "$disp" = 12.3-nq1v11 ]; then
+            result power-cycle-needed "no activation path on this display (no IOC switches the FPGA rails); switch the display/system off and on: the written image runs at power-on"
+            echo "NOTICE switch the system off and on to start the new display image"; exit 4
+        fi
         echo "NOTICE the display goes dark for about 5 s while the FPGA restarts"
         sleep 2
         if [ "${FAKE_FPGA_ACTIVATE:-0}" = 0 ]; then result ok "running from the OTA slot, slot carries the image"; exit 0; fi
